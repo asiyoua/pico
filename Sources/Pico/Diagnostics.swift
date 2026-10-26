@@ -7,7 +7,16 @@ import Foundation
 /// build from growing an unbounded log file for every poll tick. The file is
 /// truncated once it exceeds ``maxBytes`` so long sessions stay bounded.
 enum DiagnosticLog {
-    private static let url = URL(fileURLWithPath: "/tmp/pico-debug.log")
+    /// 日志放用户自己的 Logs 目录。原先固定在 /tmp/pico-debug.log：那是个
+    /// 公共可写目录，任何进程都能抢先用同名符号链接把写入引到别处，而且
+    /// 路径人人可猜。
+    static let url: URL = {
+        let logs = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Logs/Pico", isDirectory: true)
+        guard let logs else { return URL(fileURLWithPath: NSTemporaryDirectory() + "pico-debug.log") }
+        try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        return logs.appendingPathComponent("pico-debug.log", isDirectory: false)
+    }()
     private static let maxBytes = 1_048_576
     /// 内存日志环：无论调试开关与否都记录，供「生成诊断报告」一键导出。
     /// 只待在本机内存里，用户主动导出报告时才随文件离开机器。
@@ -38,7 +47,7 @@ enum DiagnosticLog {
         } else {
             try? data.write(to: url, options: .atomic)
         }
-        // /tmp is shared; keep the log readable by the current user only.
+        // 兜底，文件只对本人可读
         try? FileManager.default.setAttributes(
             [.posixPermissions: 0o600], ofItemAtPath: url.path)
     }

@@ -185,6 +185,15 @@ enum L10n {
     static func historyEmpty(_ lang: UILanguage) -> String {
         lang == .chinese ? "暂时没有已完成的翻译记录。" : "No completed translations yet."
     }
+    static func historyTruncated(_ count: Int, _ lang: UILanguage) -> String {
+        lang == .chinese
+            ? "只显示最近 \(count) 条，导出包含全部记录。"
+            : "Showing the most recent \(count); export includes everything."
+    }
+    /// 翻译失败时浮窗里的提示抬头
+    static func translationFailed(_ lang: UILanguage) -> String {
+        lang == .chinese ? "翻译失败" : "Translation failed"
+    }
     static func translateShortcut(_ lang: UILanguage) -> String {
         lang == .chinese ? "翻译快捷键" : "Translation Shortcut"
     }

@@ -1190,6 +1190,11 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 12)
             } else {
+                if history.isTruncated {
+                    Text(L10n.historyTruncated(TranslationHistoryStore.displayLimit, lang))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 historyTable
             }
         }
@@ -1259,11 +1264,15 @@ struct SettingsView: View {
         panel.allowedContentTypes = [UTType(filenameExtension: format.fileExtension) ?? .data]
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            do {
-                try TranslationHistoryExporter.export(history.entries, format: format, language: lang, to: url)
-                historyExportMessage = url.lastPathComponent
-            } catch {
-                historyExportMessage = error.localizedDescription
+            // 面板只持有最近 500 条，导出要的是全部：从库里重新取一遍
+            Task { @MainActor in
+                let all = await history.allEntries(retention: settings.historyRetention)
+                do {
+                    try TranslationHistoryExporter.export(all, format: format, language: lang, to: url)
+                    historyExportMessage = url.lastPathComponent
+                } catch {
+                    historyExportMessage = error.localizedDescription
+                }
             }
         }
     }

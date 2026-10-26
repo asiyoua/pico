@@ -58,6 +58,15 @@ actor TranslationHistoryStore {
     private var database: OpaquePointer { connection.handle }
     nonisolated let databaseURL: URL
 
+    /// 历史面板一次加载的条数上限。全表 SELECT 曾经挂在「每翻一句」的热
+    /// 路径上，五万条时单次查询就要几十毫秒，还要在主线程建同样多的
+    /// 字符串。面板只看得到最近的内容，导出另走 `loadAll`。
+    static let displayLimit = 500
+
+    nonisolated var backupsDirectoryURL: URL {
+        databaseURL.deletingLastPathComponent().appendingPathComponent("backups", isDirectory: true)
+    }
+
     init(databaseURL: URL) throws {
         self.databaseURL = databaseURL
         try FileManager.default.createDirectory(
@@ -89,7 +98,6 @@ actor TranslationHistoryStore {
         try Self.execute(
             "CREATE INDEX IF NOT EXISTS translation_history_created_at ON translation_history(created_at DESC);",
             database: opened)
-        Task { try? await backupDaily() }
     }
 
     static func defaultDatabaseURL(fileManager: FileManager = .default) throws -> URL {
@@ -103,17 +111,21 @@ actor TranslationHistoryStore {
             .appendingPathComponent("translation-history.sqlite", isDirectory: false)
     }
 
-    func recordAndLoad(
+    /// Inserts one translation and returns just that row. Callers that keep a
+    /// list on screen prepend the result instead of re-reading the table: the
+    /// insert happens on every typing pause, so anything proportional to the
+    /// table size does not belong here.
+    @discardableResult
+    func record(
         sourceText: String,
         translatedText: String,
         sourceLanguage: Language,
         targetLanguage: Language,
-        retention: HistoryRetention,
         now: Date = .now
-    ) throws -> [TranslationHistoryEntry] {
+    ) throws -> TranslationHistoryEntry? {
         let source = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
         let translation = translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !source.isEmpty, !translation.isEmpty else { return try load(retention: retention, now: now) }
+        guard !source.isEmpty, !translation.isEmpty else { return nil }
 
         let statement = try prepare("""
             INSERT INTO translation_history
@@ -127,17 +139,36 @@ actor TranslationHistoryStore {
         bind(source, to: statement, at: 4)
         bind(translation, to: statement, at: 5)
         try stepDone(statement)
-        return try load(retention: retention, now: now)
+        return TranslationHistoryEntry(
+            id: sqlite3_last_insert_rowid(database),
+            createdAt: now,
+            sourceLanguage: sourceLanguage,
+            targetLanguage: targetLanguage,
+            sourceText: source,
+            translatedText: translation)
     }
 
+    /// Newest rows for the history panel, capped at ``displayLimit``.
     func load(retention: HistoryRetention, now: Date = .now) throws -> [TranslationHistoryEntry] {
+        try load(retention: retention, limit: Self.displayLimit, now: now)
+    }
+
+    /// Every retained row, used by export so a capped panel never produces a
+    /// truncated file.
+    func loadAll(retention: HistoryRetention, now: Date = .now) throws -> [TranslationHistoryEntry] {
+        try load(retention: retention, limit: nil, now: now)
+    }
+
+    func load(retention: HistoryRetention, limit: Int?, now: Date = .now) throws -> [TranslationHistoryEntry] {
         try prune(retention: retention, now: now)
         let statement = try prepare("""
             SELECT id, created_at, source_language, target_language, source_text, translated_text
             FROM translation_history
-            ORDER BY created_at DESC, id DESC;
+            ORDER BY created_at DESC, id DESC
+            \(limit == nil ? "" : "LIMIT ?");
             """)
         defer { sqlite3_finalize(statement) }
+        if let limit { sqlite3_bind_int(statement, 1, Int32(max(0, limit))) }
 
         var entries: [TranslationHistoryEntry] = []
         var result = sqlite3_step(statement)
@@ -174,34 +205,49 @@ actor TranslationHistoryStore {
             translatedText: translatedText)
     }
 
+    /// Launch-time housekeeping, in an order the retention promise depends on:
+    /// expired rows go first, the snapshot is taken from the already-pruned
+    /// database, and expired snapshots are swept last. Taking the snapshot
+    /// before pruning is what used to leave a month of text in `backups/`
+    /// while the panel claimed a 7-day window.
+    func startupMaintenance(retention: HistoryRetention, now: Date = .now) throws {
+        try prune(retention: retention, now: now)
+        try backupDaily(retention: retention, now: now)
+    }
+
     /// Once per launch, snapshots the whole database into a `backups/` folder
     /// next to the live file (one file per day, newest 7 kept). VACUUM INTO
     /// writes a consistent compact copy, so even if the live database is ever
     /// deleted or corrupted externally, at most one day of history is at risk.
-    func backupDaily() throws {
-        let directory = databaseURL.deletingLastPathComponent()
-            .appendingPathComponent("backups", isDirectory: true)
+    func backupDaily(retention: HistoryRetention = .forever, now: Date = .now) throws {
+        let directory = backupsDirectoryURL
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-        let target = directory.appendingPathComponent("history-\(formatter.string(from: Date())).sqlite")
+        let target = directory.appendingPathComponent(
+            "history-\(Self.snapshotDateFormatter.string(from: now)).sqlite")
         try? FileManager.default.removeItem(at: target)
         let statement = try prepare("VACUUM INTO ?;")
         sqlite3_bind_text(statement, 1, (target.path as NSString).utf8String, -1, sqliteTransient)
         defer { sqlite3_finalize(statement) }
         try stepDone(statement)
-        // Retain the newest seven daily snapshots.
-        var backups = ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
-            .filter { $0.hasPrefix("history-") && $0.hasSuffix(".sqlite") }
-            .sorted()
-        while backups.count > 7, let oldest = backups.first {
-            try? FileManager.default.removeItem(at: directory.appendingPathComponent(oldest))
-            backups.removeFirst()
-        }
+        pruneBackups(retention: retention, now: now)
     }
 
+    /// 记录路径不再回读整表，顺带触发的清理也就没了：保留期是按时间走的，
+    /// 长会话里没人清，过期内容会一直堆到下次启动。这里每小时最多清一次，
+    /// 既不让它堆着，也不把 DELETE 压回每次输入停顿。
+    func pruneIfDue(
+        retention: HistoryRetention, now: Date = .now, interval: TimeInterval = 3600
+    ) throws {
+        guard retention.cutoffDate(now: now) != nil else { return }
+        guard now.timeIntervalSince(lastPruneAt) >= interval else { return }
+        try prune(retention: retention, now: now)
+    }
+
+    private var lastPruneAt = Date.distantPast
+
     func prune(retention: HistoryRetention, now: Date = .now) throws {
+        lastPruneAt = now
+        pruneBackups(retention: retention, now: now)
         guard let cutoff = retention.cutoffDate(now: now) else { return }
         let statement = try prepare("DELETE FROM translation_history WHERE created_at < ?;")
         defer { sqlite3_finalize(statement) }
@@ -209,13 +255,65 @@ actor TranslationHistoryStore {
         try stepDone(statement)
     }
 
+    /// Snapshots are text too: a snapshot older than the retention window
+    /// holds content the user was told is gone, so it goes with the rows.
+    /// The newest-seven cap still applies inside the window.
+    func pruneBackups(retention: HistoryRetention, now: Date = .now, keeping maximum: Int = 7) {
+        let directory = backupsDirectoryURL
+        let fileManager = FileManager.default
+        var names = ((try? fileManager.contentsOfDirectory(atPath: directory.path)) ?? [])
+            .filter { $0.hasPrefix("history-") && $0.hasSuffix(".sqlite") }
+            .sorted()
+        if let cutoff = retention.cutoffDate(now: now) {
+            let cutoffDay = Calendar.current.startOfDay(for: cutoff)
+            names.removeAll { name in
+                // 日期解析不出来的文件一律当作过期：宁可丢一份备份，
+                // 也不留一份说不清年龄的历史原文
+                guard let day = Self.snapshotDate(fromFileName: name), day >= cutoffDay else {
+                    try? fileManager.removeItem(at: directory.appendingPathComponent(name))
+                    return true
+                }
+                return false
+            }
+        }
+        while names.count > maximum, let oldest = names.first {
+            try? fileManager.removeItem(at: directory.appendingPathComponent(oldest))
+            names.removeFirst()
+        }
+    }
+
     /// Removes every row and vacuums so deleted text leaves no residue in
-    /// free pages of the database file.
+    /// free pages of the database file. Snapshots go too — leaving them was
+    /// the gap between 「一键清空」 and what stayed on disk.
     func deleteAll() throws {
         let statement = try prepare("DELETE FROM translation_history;")
         defer { sqlite3_finalize(statement) }
         try stepDone(statement)
         try Self.execute("VACUUM;", database: database)
+        deleteAllBackups()
+    }
+
+    func deleteAllBackups() {
+        let fileManager = FileManager.default
+        let directory = backupsDirectoryURL
+        for name in (try? fileManager.contentsOfDirectory(atPath: directory.path)) ?? []
+        where name.hasPrefix("history-") && name.hasSuffix(".sqlite") {
+            try? fileManager.removeItem(at: directory.appendingPathComponent(name))
+        }
+    }
+
+    nonisolated static let snapshotDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
+
+    nonisolated static func snapshotDate(fromFileName name: String) -> Date? {
+        guard name.hasPrefix("history-"), name.hasSuffix(".sqlite") else { return nil }
+        let stamp = name.dropFirst("history-".count).dropLast(".sqlite".count)
+        return snapshotDateFormatter.date(from: String(stamp))
     }
 
     private static func execute(_ sql: String, database: OpaquePointer) throws {
@@ -260,6 +358,10 @@ final class TranslationHistoryController: ObservableObject {
 
     private let store: TranslationHistoryStore?
 
+    /// True while the panel is showing a capped slice of a larger table, so
+    /// the UI can say so instead of implying the rest was deleted.
+    @Published private(set) var isTruncated = false
+
     init(databaseURL: URL? = nil) {
         do {
             store = try TranslationHistoryStore(databaseURL: databaseURL ?? TranslationHistoryStore.defaultDatabaseURL())
@@ -269,11 +371,25 @@ final class TranslationHistoryController: ObservableObject {
         }
     }
 
+    /// Prune expired rows and snapshot the database, once per launch.
+    func performStartupMaintenance(retention: HistoryRetention) {
+        guard let store else { return }
+        Task {
+            do {
+                try await store.startupMaintenance(retention: retention)
+            } catch {
+                DiagnosticLog.write("history maintenance failed")
+            }
+        }
+    }
+
     func reload(retention: HistoryRetention) {
         guard let store else { return }
         Task {
             do {
-                entries = try await store.load(retention: retention)
+                let loaded = try await store.load(retention: retention)
+                entries = loaded
+                isTruncated = loaded.count >= TranslationHistoryStore.displayLimit
                 errorMessage = nil
             } catch {
                 errorMessage = error.localizedDescription
@@ -281,6 +397,8 @@ final class TranslationHistoryController: ObservableObject {
         }
     }
 
+    /// Appends one row and mirrors it into the on-screen list. The table is
+    /// never re-read here: this runs on every translation.
     func record(
         sourceText: String,
         translatedText: String,
@@ -291,26 +409,45 @@ final class TranslationHistoryController: ObservableObject {
         guard let store else { return }
         Task {
             do {
-                entries = try await store.recordAndLoad(
+                guard let entry = try await store.record(
                     sourceText: sourceText,
                     translatedText: translatedText,
                     sourceLanguage: sourceLanguage,
-                    targetLanguage: targetLanguage,
-                    retention: retention)
+                    targetLanguage: targetLanguage)
+                else { return }
+                entries.insert(entry, at: 0)
+                if entries.count > TranslationHistoryStore.displayLimit {
+                    entries.removeLast(entries.count - TranslationHistoryStore.displayLimit)
+                    isTruncated = true
+                }
                 errorMessage = nil
+                // 保留期清理：每小时最多一次，顺带把列表里过期的那几条摘掉
+                try? await store.pruneIfDue(retention: retention)
+                if let cutoff = retention.cutoffDate(now: .now) {
+                    entries.removeAll { $0.createdAt < cutoff }
+                }
             } catch {
                 errorMessage = error.localizedDescription
             }
         }
     }
 
+    /// Every retained row, for export. The panel keeps only the newest slice,
+    /// so exporting what is on screen would silently drop the rest.
+    func allEntries(retention: HistoryRetention) async -> [TranslationHistoryEntry] {
+        guard let store else { return [] }
+        return (try? await store.loadAll(retention: retention)) ?? entries
+    }
+
     /// Deletes every history row immediately, on explicit user request.
+    /// Daily snapshots go with them.
     func clearAll() {
         guard let store else { return }
         Task {
             do {
                 try await store.deleteAll()
                 entries = []
+                isTruncated = false
                 errorMessage = nil
             } catch {
                 errorMessage = error.localizedDescription

@@ -590,8 +590,12 @@ final class OverlayPanel: NSPanel {
         entry.moveObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didMoveNotification, object: panel, queue: .main
         ) { [weak self, weak panel] _ in
-            guard let self, let panel, !self.isApplyingProgrammaticFrame else { return }
-            self.pin(id, topLeft: CGPoint(x: panel.frame.minX, y: panel.frame.maxY))
+            // didMove 一定在主线程投递，assumeIsolated 把这个事实告诉编译器，
+            // 省掉一次跳转（换成 Task 会让拖拽落后一帧）
+            MainActor.assumeIsolated {
+                guard let self, let panel, !self.isApplyingProgrammaticFrame else { return }
+                self.pin(id, topLeft: CGPoint(x: panel.frame.minX, y: panel.frame.maxY))
+            }
         }
         entries.append(entry)
         installContent(for: entry)
@@ -680,7 +684,7 @@ final class OverlayPanel: NSPanel {
                 90, (screenForEntry(id)?.visibleFrame.height ?? 900) - 120),
             onClose: { [weak self] in self?.remove(id) },
             onCopy: { [weak self] in
-                TranslationClipboard.copy(text)
+                _ = TranslationClipboard.copy(text)
                 self?.onCopyToPasteboard?(text)
             },
             onHoverChange: { [weak self] hovering in

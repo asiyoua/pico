@@ -32,6 +32,9 @@ enum InstallHealer {
 
     /// 复制到 /Applications（不可写则回退 ~/Applications），剥掉 quarantine
     /// 并返回目标路径；已有同名 app 时替换。
+    ///
+    /// 先整份拷到旁边的 `.Pico.app.incoming`，拷成功再替换目标。原先是先
+    /// 删目标再拷，拷到一半失败（盘满、源在已弹出的映像上）就两头落空。
     static func relocate(appPath: String = Bundle.main.bundlePath) throws -> String {
         let fm = FileManager.default
         let destinations = ["/Applications", NSHomeDirectory() + "/Applications"]
@@ -41,11 +44,20 @@ enum InstallHealer {
             guard fm.isWritableFile(atPath: dir.path) else { continue }
             let dest = dir.appendingPathComponent("Pico.app", isDirectory: true)
             if dest.path == appPath { return dest.path }
-            if fm.fileExists(atPath: dest.path) {
-                try fm.removeItem(at: dest)
+            let staging = dir.appendingPathComponent(".Pico.app.incoming", isDirectory: true)
+            try? fm.removeItem(at: staging)
+            try fm.copyItem(at: URL(fileURLWithPath: appPath), to: staging)
+            stripQuarantine(at: staging.path)
+            do {
+                if fm.fileExists(atPath: dest.path) {
+                    _ = try fm.replaceItemAt(dest, withItemAt: staging)
+                } else {
+                    try fm.moveItem(at: staging, to: dest)
+                }
+            } catch {
+                try? fm.removeItem(at: staging)
+                throw error
             }
-            try fm.copyItem(atPath: appPath, toPath: dest.path)
-            stripQuarantine(at: dest.path)
             return dest.path
         }
         throw CocoaError(.fileWriteNoPermission)
@@ -62,20 +74,23 @@ enum InstallHealer {
         process.waitUntilExit()
     }
 
-    /// 退出所有实例（含本进程与可能存在的重复实例）后启动搬好位置的副本
-    static func spawnRelaunch(dest: String) {
-        let script = """
+    /// 退出所有实例（含本进程与可能存在的重复实例）后启动搬好位置的副本。
+    /// 目标路径走位置参数，不内插进脚本正文（目录名里的 `$(…)` 会被 sh
+    /// 当命令执行）。
+    static let relaunchScript = """
+    sleep 0.5
+    pkill -x Pico 2>/dev/null || true
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        pgrep -x Pico >/dev/null 2>&1 || break
         sleep 0.5
-        pkill -x Pico 2>/dev/null || true
-        for i in 1 2 3 4 5 6 7 8 9 10; do
-            pgrep -x Pico >/dev/null 2>&1 || break
-            sleep 0.5
-        done
-        open "\(dest)"
-        """
+    done
+    open "$1"
+    """
+
+    static func spawnRelaunch(dest: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", script]
+        process.arguments = ["-c", relaunchScript, "pico-relaunch", dest]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try? process.run()

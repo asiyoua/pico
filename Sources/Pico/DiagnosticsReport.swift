@@ -81,7 +81,7 @@ enum DiagnosticsReport {
         lines.append("[recent_log] (最近 \(recentLog.count) 条，仅含长度与标识)")
         lines.append(contentsOf: recentLog)
         lines.append(String(repeating: "=", count: 60))
-        lines.append("[debug_file] /tmp/pico-debug.log exists=\(debugLogExists)")
+        lines.append("[debug_file] \(DiagnosticLog.url.path) exists=\(debugLogExists)")
         if debugLogExists { lines.append(contentsOf: debugLogTail) }
         lines.append("")
         return lines.joined(separator: "\n")
@@ -137,7 +137,9 @@ enum DiagnosticsReport {
         guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return nil }
         var buffer = [CChar](repeating: 0, count: size)
         guard sysctlbyname(name, &buffer, &size, nil, 0) == 0 else { return nil }
-        return String(cString: buffer)
+        // sysctl 返回的是以 \0 结尾的 C 字符串，先砍掉结尾再按 UTF-8 解码
+        let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     static func osVersion() -> String {

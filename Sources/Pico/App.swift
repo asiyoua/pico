@@ -41,31 +41,44 @@ struct MenuBarMenu: View {
         super.init()
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installEditingMenu()
         state.startTranslationHost()
     }
-    /// Clicking the Dock icon with no visible windows opens settings, so the
-    /// app is always configurable even when the menu bar item is hard to spot.
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { state.presentSettings() }
-        return true
-    }
-    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
-        let lang = state.settings.uiLanguage
-        let menu = NSMenu()
-        let settings = NSMenuItem(title: L10n.menuSettings(lang), action: #selector(openSettingsFromDock), keyEquivalent: "")
-        let toggle = NSMenuItem(
-            title: state.enabled ? L10n.pause(lang) : L10n.resume(lang),
-            action: #selector(toggleFromDock), keyEquivalent: "")
-        let quit = NSMenuItem(title: L10n.quit(lang), action: #selector(quitFromDock), keyEquivalent: "")
-        [settings, toggle, quit].forEach {
-            $0.target = self
-            menu.addItem($0)
+
+    /// Pico 以 LSUIElement 运行（只在菜单栏露面，不占 Dock）。这类应用没有
+    /// 系统给的主菜单，而 AppKit 的 ⌘C/⌘V/⌘X/⌘A/⌘Z 全靠主菜单里的快捷键
+    /// 派发——缺了它，设置窗里的 API Key、接口地址、系统提示词就只能手敲。
+    /// 这份菜单不会显示在任何地方，只为把这些快捷键接回文本框。
+    private func installEditingMenu() {
+        let editMenu = NSMenu(title: "Edit")
+        let items: [(String, Selector, String, NSEvent.ModifierFlags)] = [
+            ("Undo", Selector(("undo:")), "z", .command),
+            ("Redo", Selector(("redo:")), "z", [.command, .shift]),
+            ("Cut", #selector(NSText.cut(_:)), "x", .command),
+            ("Copy", #selector(NSText.copy(_:)), "c", .command),
+            ("Paste", #selector(NSText.paste(_:)), "v", .command),
+            ("Select All", #selector(NSText.selectAll(_:)), "a", .command),
+        ]
+        for (title, action, key, modifiers) in items {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.keyEquivalentModifierMask = modifiers
+            editMenu.addItem(item)
         }
-        return menu
+        // 关掉设置/欢迎窗用 ⌘W，退出用 ⌘Q：菜单栏菜单之外的习惯路径
+        let windowItems: [(String, Selector, String)] = [
+            ("Close", #selector(NSWindow.performClose(_:)), "w"),
+            ("Quit Pico", #selector(NSApplication.terminate(_:)), "q"),
+        ]
+        for (title, action, key) in windowItems {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            editMenu.addItem(item)
+        }
+        let editItem = NSMenuItem()
+        editItem.submenu = editMenu
+        let mainMenu = NSMenu()
+        mainMenu.addItem(editItem)
+        NSApp.mainMenu = mainMenu
     }
-    @objc private func openSettingsFromDock() { state.presentSettings() }
-    @objc private func toggleFromDock() { state.toggle() }
-    @objc private func quitFromDock() { NSApp.terminate(nil) }
 }
 
 @MainActor final class AppState: ObservableObject {
@@ -208,6 +221,7 @@ struct MenuBarMenu: View {
         applyTranslationSettings()
         applyClipboardSettings()
         autoUpdater.startMonitoring()
+        history.performStartupMaintenance(retention: settings.historyRetention)
         history.reload(retention: settings.historyRetention)
         DiagnosticLog.write("init showWelcome=\(showWelcome) onboarded=\(UserDefaults.standard.bool(forKey: "onboardingComplete"))")
         if showWelcome {
@@ -472,10 +486,14 @@ struct MenuBarMenu: View {
         logger.info("translation requested length=\(text.count, privacy: .public)")
         let coordinator = coordinator
         Task { [weak self, coordinator] in
-            guard let result = await coordinator.translate(text) else {
+            let outcome = await coordinator.attempt(text)
+            guard case let .translated(result) = outcome else {
                 await MainActor.run {
                     DiagnosticLog.write("translation returned no result")
                     self?.logger.info("translation returned no result")
+                    if case let .failed(message) = outcome {
+                        self?.presentTranslationFailure(message, on: screen)
+                    }
                 }
                 return
             }
@@ -528,6 +546,27 @@ struct MenuBarMenu: View {
         if pendingAction?.applyReplaceWhenReady == true { applyPendingReplace() }
         if pendingAction?.applyCopyWhenReady == true { applyPendingCopy() }
     }
+    /// 翻译失败时在浮窗里说一声。失败原本只写进诊断日志，用户那边就是
+    /// 「打了字什么也没发生」——API Key 填错、语言包没装、服务商报错，
+    /// 表现完全一样，无从判断。
+    ///
+    /// 同一条原因 30 秒内只提示一次：连不上服务商时每个停顿都会失败一次，
+    /// 不节流就成了刷屏。
+    private func presentTranslationFailure(_ message: String, on screen: NSScreen?) {
+        let now = Date()
+        if lastFailureMessage == message, now.timeIntervalSince(lastFailureShownAt) < 30 { return }
+        lastFailureMessage = message
+        lastFailureShownAt = now
+        DiagnosticLog.write("translation failed surfaced length=\(message.count)")
+        logger.info("translation failed surfaced")
+        overlay.show(
+            "\(L10n.translationFailed(settings.uiLanguage))：\(message)",
+            key: Self.failureOverlayKey, on: screen)
+    }
+    private static let failureOverlayKey = "pico.translation-failure"
+    private var lastFailureMessage: String?
+    private var lastFailureShownAt = Date.distantPast
+
     private func speakIfAllowed(_ text: String) {
         guard speechPolicy.shouldSpeak(
             speechEnabled: settings.speechEnabled,
@@ -654,6 +693,12 @@ struct MenuBarMenu: View {
     /// configured source language so code and links stay quiet.
     func translateCopiedText(_ rawText: String? = nil, autoTriggered: Bool) {
         guard enabled, settings.clipboardTranslationEnabled else { return }
+        // 快捷键路径自己读剪贴板，密码管理器的隐私标记在这里也要认
+        if rawText == nil,
+            PasteboardPrivacyMarker.shouldSkipCurrentPasteboard(markers: PasteboardPrivacyMarker.explicit) {
+            DiagnosticLog.write("clipboard hotkey skipped private marker")
+            return
+        }
         guard var text = (rawText ?? NSPasteboard.general.string(forType: .string))?
             .trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty
         else { return }
@@ -678,7 +723,15 @@ struct MenuBarMenu: View {
         logger.info("clipboard translation requested length=\(text.count, privacy: .public)")
         let coordinator = coordinator
         Task { [weak self, coordinator] in
-            guard let result = await coordinator.translate(text) else { return }
+            let outcome = await coordinator.attempt(text)
+            guard case let .translated(result) = outcome else {
+                await MainActor.run {
+                    if case let .failed(message) = outcome {
+                        self?.presentTranslationFailure(message, on: NSScreen.main)
+                    }
+                }
+                return
+            }
             await MainActor.run {
                 guard let self else { return }
                 self.acceptTranslationResult(

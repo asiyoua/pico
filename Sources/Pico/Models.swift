@@ -346,26 +346,53 @@ public actor TranslationCoordinator {
         await translate(text, from: sourceLanguage, to: targetLanguage)
     }
 
+    /// Optional-returning wrapper kept for callers that have nothing to say
+    /// about a failure.
     public func translate(_ text: String, from source: Language, to target: Language) async -> String? {
+        guard case let .translated(value) = await attempt(text, from: source, to: target) else { return nil }
+        return value
+    }
+
+    public func attempt(_ text: String) async -> TranslationAttempt {
+        await attempt(text, from: sourceLanguage, to: targetLanguage)
+    }
+
+    /// Same work as ``translate(_:from:to:)`` but keeps the reason a request
+    /// produced nothing. A wrong API key used to look exactly like silence.
+    public func attempt(_ text: String, from source: Language, to target: Language) async -> TranslationAttempt {
         let key = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return nil }
-        guard source != target else { return key }
+        guard !key.isEmpty else { return .superseded }
+        guard source != target else { return .translated(key) }
         generation += 1
         let current = generation
         task?.cancel()
         let cacheKey = CacheKey(text: key, source: source, target: target)
-        if let cached = cache[cacheKey] { return cached }
+        if let cached = cache[cacheKey] { return .translated(cached) }
         let newTask = Task { try await engine.translate(key, from: source, to: target) }
         task = newTask
         do {
             let value = try await newTask.value
-            guard current == generation, !Task.isCancelled else { return nil }
+            guard current == generation, !Task.isCancelled else { return .superseded }
             storeInCache(cacheKey, value)
-            return value
+            return .translated(value)
+        } catch is CancellationError {
+            return .superseded
         } catch {
             DiagnosticLog.write("translation error type=\(String(reflecting: error))")
-            return nil
+            // 被新句子顶掉的请求照旧沉默：用户正在打字，上一句失败与否
+            // 已经不重要了，弹提示只会碍事
+            guard current == generation else { return .superseded }
+            return .failed(Self.failureMessage(for: error))
         }
+    }
+
+    /// 服务端的错误正文可能很长（整个 JSON 都带回来），截断到一行能读完。
+    static func failureMessage(for error: Error, limit: Int = 160) -> String {
+        let raw = ((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = raw.isEmpty ? String(describing: error) : raw
+        return message.count <= limit ? message : String(message.prefix(limit)) + "…"
     }
 
     private func storeInCache(_ key: CacheKey, _ value: String) {
@@ -389,8 +416,22 @@ public protocol TranslationEngine: Sendable {
     func translate(_ text: String, from: Language, to: Language) async throws -> String
 }
 
-enum TranslationSessionError: Error {
+/// 一次翻译请求的结局。`superseded` 表示请求被新句子取代或主动取消，
+/// 调用方该保持安静；`failed` 才是需要让用户看见的。
+public enum TranslationAttempt: Sendable, Equatable {
+    case translated(String)
+    case superseded
+    case failed(String)
+}
+
+enum TranslationSessionError: Error, LocalizedError {
     case unavailable
+
+    /// 与 LLMTranslationError 一致用英文：这些文案会被原样塞进提示里，
+    /// 混排两种语言比统一英文更难读
+    var errorDescription: String? {
+        "Local translation is not ready. Check that the language pack is installed."
+    }
 }
 
 @MainActor

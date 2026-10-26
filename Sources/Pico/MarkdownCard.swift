@@ -183,7 +183,7 @@ enum MarkdownCard {
         _ text: String, fontSize: CGFloat, accentColor: Color, weight: Font.Weight = .medium
     ) -> AttributedString {
         let base = Font.system(size: fontSize, weight: weight)
-        var attributed = convertedInline(text, base: base, accent: accentColor)
+        let attributed = convertedInline(text, base: base, accent: accentColor)
         guard String(attributed.characters).contains("**") else { return attributed }
         // 首轮解析仍残留字面 **（标记被引擎挪错位、配对破损）——按 ** 切分，
         // 奇数段渲染为粗体

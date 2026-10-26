@@ -478,34 +478,68 @@ final class AutoUpdateController: ObservableObject {
         return file
     }
 
+    /// 换装脚本。路径一律走位置参数（$1/$2/$3），绝不内插进脚本正文——
+    /// 应用可以装在用户起名的任何目录下，而 sh 的双引号里 `$(…)` 和反引号
+    /// 照样展开，内插等于把目录名当代码执行。
+    ///
+    /// 三道闸：
+    /// 1. `codesign --verify` 确认下载的包自身完整没被改过；
+    /// 2. 签发者与现役版本逐字比对，换了证书的包一律拒绝——这是「下载源被
+    ///    掉包」能被挡住的唯一一环（域名白名单只管传输路径）；
+    /// 3. 先把新版完整拷到旁边，拷成功才动现役版本，最后一步只剩一个 mv。
+    ///    原先是先 `rm -rf` 再 `cp`，`cp` 失败（盘满、映像损坏）用户的
+    ///    Pico 就没了。
+    ///
+    /// 无论成败，退出钩子都会把 `$2` 位置的应用重新拉起来：校验不通过时
+    /// 用户拿回的是原来那个能用的版本。
+    nonisolated static let updateScript = """
+    set -e
+    DMG="$1"
+    TARGET="$2"
+    PARENT="$3"
+    STAGE="$PARENT/.Pico.app.incoming"
+    MOUNT="$(mktemp -d /tmp/pico-update.XXXXXX)"
+    finish() {
+        hdiutil detach "$MOUNT" >/dev/null 2>&1 || true
+        rmdir "$MOUNT" 2>/dev/null || true
+        rm -rf "$STAGE"
+        open "$TARGET" >/dev/null 2>&1 || true
+    }
+    trap finish EXIT
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        pgrep -x Pico >/dev/null 2>&1 || break
+        sleep 0.5
+    done
+    hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MOUNT" >/dev/null
+    NEW="$MOUNT/Pico.app"
+    codesign --verify --strict "$NEW"
+    CURRENT_AUTHORITY="$(codesign -dvv "$TARGET" 2>&1 | grep '^Authority=' | head -1)"
+    NEW_AUTHORITY="$(codesign -dvv "$NEW" 2>&1 | grep '^Authority=' | head -1)"
+    [ -n "$NEW_AUTHORITY" ]
+    [ "$CURRENT_AUTHORITY" = "$NEW_AUTHORITY" ]
+    rm -rf "$STAGE"
+    cp -R "$NEW" "$STAGE"
+    rm -rf "$TARGET"
+    mv "$STAGE" "$TARGET"
+    rm -f "$DMG"
+    """
+
+    /// 换装目标：按应用当前真实位置（不强制 /Applications）；App
+    /// Translocation 下原地不可写，回落到 /Applications。
+    nonisolated static func updateTargetPath(bundlePath: String) -> String {
+        bundlePath.contains("AppTranslocation") ? "/Applications/Pico.app" : bundlePath
+    }
+
     /// Spawns a detached helper that waits for this app to exit, swaps the
     /// installed bundle with the staged DMG contents and relaunches. The
     /// helper survives the app quitting because it is orphaned to launchd.
-    /// 按应用当前真实位置换装（不强制 /Applications）；App Translocation
-    /// 下原地不可写，回落到 /Applications。
     private func applyStagedUpdateAndRelaunch(dmgFile: URL) {
-        let mountPoint = "/tmp/pico-update-mount"
-        let bundlePath = Bundle.main.bundlePath
-        let target = bundlePath.contains("AppTranslocation") ? "/Applications/Pico.app" : bundlePath
+        let target = Self.updateTargetPath(bundlePath: Bundle.main.bundlePath)
         let parent = (target as NSString).deletingLastPathComponent
-        let script = """
-        set -e
-        for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-            pgrep -f "Pico.app/Contents/MacOS/Pico" >/dev/null 2>&1 || break
-            sleep 0.5
-        done
-        mkdir -p "\(mountPoint)"
-        hdiutil attach "\(dmgFile.path)" -nobrowse -readonly -mountpoint "\(mountPoint)" >/dev/null
-        rm -rf "\(target)"
-        cp -R "\(mountPoint)/Pico.app" "\(parent)/"
-        hdiutil detach "\(mountPoint)" >/dev/null 2>&1 || true
-        rm -f "\(dmgFile.path)"
-        rmdir "\(mountPoint)" 2>/dev/null || true
-        open "\(target)"
-        """
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", script]
+        // sh -c <script> <$0> <$1> <$2> <$3>
+        process.arguments = ["-c", Self.updateScript, "pico-update", dmgFile.path, target, parent]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try? process.run()
