@@ -134,7 +134,32 @@ enum L10n {
     }
     static func modelPlaceholder(_ lang: UILanguage) -> String { lang == .chinese ? "例如：DeepSeek 主模型" : "For example: Primary DeepSeek" }
     static func urlPlaceholder(_ lang: UILanguage) -> String { "https://api.example.com/v1" }
-    static func modelIDPlaceholder(_ lang: UILanguage) -> String { lang == .chinese ? "例如：deepseek-chat" : "For example: deepseek-chat" }
+    static func modelIDPlaceholder(_ lang: UILanguage) -> String {
+        lang == .chinese ? "服务返回的模型名" : "Name returned by the server"
+    }
+    static func localModelsLooking(_ lang: UILanguage) -> String {
+        lang == .chinese ? "正在查看这台 Mac 上正在运行的模型。" : "Looking for models running on this Mac."
+    }
+    static func localModelsNone(_ lang: UILanguage) -> String {
+        lang == .chinese
+            ? "这台 Mac 上没有正在运行的模型服务。模型名称先空着，你来填。"
+            : "No model server is running on this Mac. The model name stays empty for you to fill in."
+    }
+    static func addBlankModel(_ lang: UILanguage) -> String {
+        lang == .chinese ? "手动添加" : "Add Manually"
+    }
+    static func addLocalModel(_ lang: UILanguage) -> String {
+        lang == .chinese ? "添加本机模型" : "Add a Local Model"
+    }
+    static func addDiscoveredModel(_ lang: UILanguage, _ modelID: String) -> String {
+        lang == .chinese ? "添加 \(modelID)" : "Add \(modelID)"
+    }
+    static func rescanLocalModels(_ lang: UILanguage) -> String {
+        lang == .chinese ? "再查一次" : "Look Again"
+    }
+    static func discoveredModelItem(_ modelID: String, _ endpoint: String) -> String {
+        "\(modelID) · \(endpoint)"
+    }
     static func modelEnabled(_ lang: UILanguage) -> String { lang == .chinese ? "启用" : "Enabled" }
     static func llmTranslationPrivacy(_ lang: UILanguage) -> String {
         lang == .chinese ? "大模型模式会把输入内容发送到所选 API 服务商。" : "Language-model mode sends typed text to the selected API provider."
@@ -695,5 +720,24 @@ enum L10n {
     }
     static func aboutContactAuthor(_ lang: UILanguage) -> String {
         lang == .chinese ? "联系作者" : "Contact the author"
+    }
+    static func aboutSupportAuthor(_ lang: UILanguage) -> String {
+        lang == .chinese ? "支持作者" : "Support the Author"
+    }
+    static func supportSheetDesc(_ lang: UILanguage) -> String {
+        lang == .chinese
+            ? "喜欢的话，欢迎请作者喝杯茶。"
+            : "If you enjoy Pico, feel free to buy the author a cup of tea."
+    }
+    static func supportSheetQuote(_ lang: UILanguage) -> String {
+        lang == .chinese
+            ? "愿每一次不经意的对照，\n都悄悄长成你的语感"
+            : "May every quiet glance grow into your feel for the language"
+    }
+    static func supportSheetHint(_ lang: UILanguage) -> String {
+        lang == .chinese ? "微信扫一扫 · 胡九思" : "Scan with WeChat · Hu Jiusi"
+    }
+    static func supportSheetClose(_ lang: UILanguage) -> String {
+        lang == .chinese ? "关闭" : "Close"
     }
 }

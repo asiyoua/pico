@@ -295,7 +295,6 @@ struct LLMModelEditor: View {
                             if draft.baseURL.isEmpty || draft.baseURL == LLMProvider.openAICompatible.defaultBaseURL {
                                 draft.baseURL = provider.defaultBaseURL
                             }
-                            if draft.model.isEmpty { draft.model = provider.defaultModel }
                         }
                     }
                     LabeledField(label: L10n.endpointURL(language)) {
@@ -572,6 +571,9 @@ struct SettingsView: View {
     @ObservedObject private var autoUpdater: AutoUpdateController
     @State private var selectedPage: Page = .general
     @State private var draggedModelID: UUID?
+    @State private var discoveredModels: [DiscoveredLocalModel] = []
+    @State private var localModelProbe: LocalModelProbeState = .idle
+    @State private var localModelProbeNonce = 0
     @State private var historyExportMessage: String?
     @State private var showingClearHistoryConfirmation = false
 
@@ -597,6 +599,23 @@ struct SettingsView: View {
         .frame(minWidth: 820, idealWidth: 900, minHeight: 560, idealHeight: 680)
         .onAppear { state.updateSettingsWindowTitle() }
         .onChange(of: settings.uiLanguage) { _, _ in state.updateSettingsWindowTitle() }
+        .task(id: localModelProbeToken) { await probeLocalModels() }
+    }
+
+    private var localModelProbeToken: String {
+        "\(settings.translationBackend.rawValue)#\(localModelProbeNonce)"
+    }
+
+    private func probeLocalModels() async {
+        guard settings.translationBackend != .local else {
+            discoveredModels = []
+            localModelProbe = .idle
+            return
+        }
+        localModelProbe = .running
+        let found = await LocalModelDiscovery.live().discover()
+        discoveredModels = found
+        localModelProbe = .finished
     }
 
     // MARK: Sidebar
@@ -952,12 +971,7 @@ struct SettingsView: View {
         Text(L10n.apiKeyKeychainHint(lang))
             .font(.caption)
             .foregroundStyle(.secondary)
-        if settings.llmModels.isEmpty {
-            Group {
-                Button(L10n.addModel(lang)) { settings.addLLMModel(defaultModel()) }
-                    .buttonStyle(.bordered)
-            }
-        } else {
+        if !settings.llmModels.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(settings.llmModels) { model in
                     LLMModelEditor(
@@ -986,17 +1000,57 @@ struct SettingsView: View {
                 }
             }
         }
+        modelAddControls
         Text(L10n.llmTranslationPrivacy(lang))
             .font(.caption)
             .foregroundStyle(.secondary)
     }
 
-    private func defaultModel() -> LLMModelConfiguration {
+    @ViewBuilder
+    private var modelAddControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if localModelProbe == .running {
+                Text(L10n.localModelsLooking(lang))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if localModelProbe == .finished, discoveredModels.isEmpty {
+                Text(L10n.localModelsNone(lang))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                if discoveredModels.count == 1, let model = discoveredModels.first {
+                    Button(L10n.addDiscoveredModel(lang, model.modelID)) {
+                        settings.addLLMModel(model.configuration())
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else if discoveredModels.count > 1 {
+                    Menu(L10n.addLocalModel(lang)) {
+                        ForEach(discoveredModels) { model in
+                            Button(L10n.discoveredModelItem(model.modelID, model.endpointLabel)) {
+                                settings.addLLMModel(model.configuration())
+                            }
+                        }
+                    }
+                }
+                Button(discoveredModels.isEmpty ? L10n.addModel(lang) : L10n.addBlankModel(lang)) {
+                    settings.addLLMModel(blankModel())
+                }
+                .buttonStyle(.bordered)
+                Button(L10n.rescanLocalModels(lang)) {
+                    localModelProbeNonce += 1
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+    }
+
+    private func blankModel() -> LLMModelConfiguration {
         LLMModelConfiguration(
-            name: lang == .chinese ? "新的 API 模型" : "New API Model",
-            provider: .openAICompatible,
-            baseURL: LLMProvider.openAICompatible.defaultBaseURL,
-            model: LLMProvider.openAICompatible.defaultModel,
+            name: "",
+            provider: .custom,
+            baseURL: "",
+            model: "",
             timeoutSeconds: 0)
     }
 

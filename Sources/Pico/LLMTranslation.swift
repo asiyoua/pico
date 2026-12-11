@@ -33,9 +33,8 @@ public enum LLMProvider: String, Codable, CaseIterable, Identifiable, Sendable, 
         }
     }
 
-    /// Common defaults shown when adding a model. Users can still override
-    /// the URL for regional gateways, proxies, or a local Ollama-compatible
-    /// server.
+    /// API root filled in only after the user picks this provider. Model ids
+    /// are never invented here; local discovery or the user supplies them.
     public var defaultBaseURL: String {
         switch self {
         case .openAICompatible: return "https://api.openai.com/v1"
@@ -43,16 +42,6 @@ public enum LLMProvider: String, Codable, CaseIterable, Identifiable, Sendable, 
         case .deepSeek: return "https://api.deepseek.com/v1"
         case .glm: return "https://open.bigmodel.cn/api/paas/v4"
         case .custom: return "https://"
-        }
-    }
-
-    public var defaultModel: String {
-        switch self {
-        case .openAICompatible: return "gpt-4.1-mini"
-        case .anthropic: return "claude-3-5-haiku-latest"
-        case .deepSeek: return "deepseek-chat"
-        case .glm: return "glm-4-flash"
-        case .custom: return ""
         }
     }
 
