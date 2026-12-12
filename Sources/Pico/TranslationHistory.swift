@@ -29,6 +29,7 @@ struct TranslationHistoryEntry: Identifiable, Equatable, Sendable {
     let targetLanguage: Language
     let sourceText: String
     let translatedText: String
+    var kept: Bool = false
 }
 
 enum HistoryExportFormat: String, CaseIterable, Identifiable {
@@ -92,9 +93,11 @@ actor TranslationHistoryStore {
                 source_language TEXT NOT NULL,
                 target_language TEXT NOT NULL,
                 source_text TEXT NOT NULL,
-                translated_text TEXT NOT NULL
+                translated_text TEXT NOT NULL,
+                kept INTEGER NOT NULL DEFAULT 0
             );
             """, database: opened)
+        try Self.ensureKeptColumn(database: opened)
         try Self.execute(
             "CREATE INDEX IF NOT EXISTS translation_history_created_at ON translation_history(created_at DESC);",
             database: opened)
@@ -126,11 +129,12 @@ actor TranslationHistoryStore {
         let source = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
         let translation = translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !source.isEmpty, !translation.isEmpty else { return nil }
+        let kept = takePendingKeep(source: source, translation: translation)
 
         let statement = try prepare("""
             INSERT INTO translation_history
-                (created_at, source_language, target_language, source_text, translated_text)
-            VALUES (?, ?, ?, ?, ?);
+                (created_at, source_language, target_language, source_text, translated_text, kept)
+            VALUES (?, ?, ?, ?, ?, ?);
             """)
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_double(statement, 1, now.timeIntervalSince1970)
@@ -138,6 +142,7 @@ actor TranslationHistoryStore {
         bind(targetLanguage.rawValue, to: statement, at: 3)
         bind(source, to: statement, at: 4)
         bind(translation, to: statement, at: 5)
+        sqlite3_bind_int(statement, 6, kept ? 1 : 0)
         try stepDone(statement)
         return TranslationHistoryEntry(
             id: sqlite3_last_insert_rowid(database),
@@ -145,7 +150,49 @@ actor TranslationHistoryStore {
             sourceLanguage: sourceLanguage,
             targetLanguage: targetLanguage,
             sourceText: source,
-            translatedText: translation)
+            translatedText: translation,
+            kept: kept)
+    }
+
+    /// Marks the newest matching row as kept. If that row has not been
+    /// inserted yet, the next `record` of the same pair is stored as kept.
+    func markKept(sourceText: String, translatedText: String) throws -> Int64? {
+        let source = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let translation = translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !source.isEmpty, !translation.isEmpty else { return nil }
+        let lookup = try prepare("""
+            SELECT id FROM translation_history
+            WHERE source_text = ? AND translated_text = ?
+            ORDER BY id DESC
+            LIMIT 1;
+            """)
+        defer { sqlite3_finalize(lookup) }
+        bind(source, to: lookup, at: 1)
+        bind(translation, to: lookup, at: 2)
+        let step = sqlite3_step(lookup)
+        if step == SQLITE_ROW {
+            let id = sqlite3_column_int64(lookup, 0)
+            let update = try prepare("UPDATE translation_history SET kept = 1 WHERE id = ?;")
+            defer { sqlite3_finalize(update) }
+            sqlite3_bind_int64(update, 1, id)
+            try stepDone(update)
+            return id
+        }
+        if step != SQLITE_DONE { throw databaseError() }
+        if !pendingKeeps.contains(where: { $0.source == source && $0.translation == translation }) {
+            pendingKeeps.append((source, translation))
+            if pendingKeeps.count > 8 { pendingKeeps.removeFirst() }
+        }
+        return nil
+    }
+
+    private var pendingKeeps: [(source: String, translation: String)] = []
+
+    private func takePendingKeep(source: String, translation: String) -> Bool {
+        guard let index = pendingKeeps.lastIndex(where: { $0.source == source && $0.translation == translation })
+        else { return false }
+        pendingKeeps.remove(at: index)
+        return true
     }
 
     /// Newest rows for the history panel, capped at ``displayLimit``.
@@ -162,7 +209,7 @@ actor TranslationHistoryStore {
     func load(retention: HistoryRetention, limit: Int?, now: Date = .now) throws -> [TranslationHistoryEntry] {
         try prune(retention: retention, now: now)
         let statement = try prepare("""
-            SELECT id, created_at, source_language, target_language, source_text, translated_text
+            SELECT id, created_at, source_language, target_language, source_text, translated_text, kept
             FROM translation_history
             ORDER BY created_at DESC, id DESC
             \(limit == nil ? "" : "LIMIT ?");
@@ -202,7 +249,31 @@ actor TranslationHistoryStore {
             sourceLanguage: sourceLanguage,
             targetLanguage: targetLanguage,
             sourceText: sourceText,
-            translatedText: translatedText)
+            translatedText: translatedText,
+            kept: sqlite3_column_int(statement, 6) != 0)
+    }
+
+    private static func ensureKeptColumn(database: OpaquePointer) throws {
+        let info = try prepareStatic("PRAGMA table_info(translation_history);", database: database)
+        defer { sqlite3_finalize(info) }
+        var hasKept = false
+        while sqlite3_step(info) == SQLITE_ROW {
+            if let name = sqlite3_column_text(info, 1), String(cString: name) == "kept" {
+                hasKept = true
+            }
+        }
+        if hasKept { return }
+        try execute(
+            "ALTER TABLE translation_history ADD COLUMN kept INTEGER NOT NULL DEFAULT 0;",
+            database: database)
+    }
+
+    private static func prepareStatic(_ sql: String, database: OpaquePointer) throws -> OpaquePointer {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw TranslationHistoryStoreError.unavailable(String(cString: sqlite3_errmsg(database)))
+        }
+        return statement
     }
 
     /// Launch-time housekeeping, in an order the retention promise depends on:
@@ -357,6 +428,7 @@ final class TranslationHistoryController: ObservableObject {
     @Published private(set) var errorMessage: String?
 
     private let store: TranslationHistoryStore?
+    private var keptIDs: Set<Int64> = []
 
     /// True while the panel is showing a capped slice of a larger table, so
     /// the UI can say so instead of implying the rest was deleted.
@@ -409,12 +481,13 @@ final class TranslationHistoryController: ObservableObject {
         guard let store else { return }
         Task {
             do {
-                guard let entry = try await store.record(
+                guard var entry = try await store.record(
                     sourceText: sourceText,
                     translatedText: translatedText,
                     sourceLanguage: sourceLanguage,
                     targetLanguage: targetLanguage)
                 else { return }
+                if keptIDs.contains(entry.id) { entry.kept = true }
                 entries.insert(entry, at: 0)
                 if entries.count > TranslationHistoryStore.displayLimit {
                     entries.removeLast(entries.count - TranslationHistoryStore.displayLimit)
@@ -426,6 +499,24 @@ final class TranslationHistoryController: ObservableObject {
                 if let cutoff = retention.cutoffDate(now: .now) {
                     entries.removeAll { $0.createdAt < cutoff }
                 }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Marks the sentence the user wrote back into the input field.
+    func markKept(sourceText: String, translatedText: String) {
+        guard let store else { return }
+        Task {
+            do {
+                if let id = try await store.markKept(sourceText: sourceText, translatedText: translatedText) {
+                    keptIDs.insert(id)
+                    if let index = entries.firstIndex(where: { $0.id == id }) {
+                        entries[index].kept = true
+                    }
+                }
+                errorMessage = nil
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -475,22 +566,31 @@ enum TranslationHistoryExporter {
         var output = "# \(L10n.historyExportTitle(language))\n"
         for group in dayGroups(entries) {
             output += "\n## \(dayString(group.day))\n\n"
-            output += "| \(L10n.historyIndex(language)) | \(L10n.historyOriginal(language)) | \(L10n.historyTranslation(language)) |\n"
-            output += "| --- | --- | --- |\n"
+            output += "| \(L10n.historyIndex(language)) | \(L10n.historyOriginal(language)) | \(L10n.historyTranslation(language)) | \(L10n.historyKept(language)) |\n"
+            output += "| --- | --- | --- | --- |\n"
             for (index, entry) in group.entries.enumerated() {
-                output += "| \(index + 1) | \(markdownCell(entry.sourceText)) | \(markdownCell(entry.translatedText)) |\n"
+                let kept = entry.kept ? L10n.historyKept(language) : ""
+                output += "| \(index + 1) | \(markdownCell(entry.sourceText)) | \(markdownCell(entry.translatedText)) | \(kept) |\n"
             }
         }
         return output
     }
 
     private static func xlsx(_ entries: [TranslationHistoryEntry], language: UILanguage, to url: URL) throws {
-        var rows: [[String]] = [[L10n.historyExportTitle(language), "", ""]]
+        var rows: [[String]] = [[L10n.historyExportTitle(language), "", "", ""]]
         for group in dayGroups(entries) {
-            rows.append([dayString(group.day), "", ""])
-            rows.append([L10n.historyIndex(language), L10n.historyOriginal(language), L10n.historyTranslation(language)])
+            rows.append([dayString(group.day), "", "", ""])
+            rows.append([
+                L10n.historyIndex(language), L10n.historyOriginal(language), L10n.historyTranslation(language),
+                L10n.historyKept(language),
+            ])
             for (index, entry) in group.entries.enumerated() {
-                rows.append([String(index + 1), excelCell(entry.sourceText), excelCell(entry.translatedText)])
+                rows.append([
+                    String(index + 1),
+                    excelCell(entry.sourceText),
+                    excelCell(entry.translatedText),
+                    entry.kept ? L10n.historyKept(language) : "",
+                ])
             }
         }
         let archive = [

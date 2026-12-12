@@ -230,6 +230,25 @@ final class TranslationHistoryTests: XCTestCase {
         return contents.filter { $0.hasPrefix("history-") && $0.hasSuffix(".sqlite") }.sorted()
     }
 
+    func testMarkKeptFlagsNewestRowAndALaterInsert() async throws {
+        let (store, cleanup) = try makeStore()
+        defer { cleanup() }
+        _ = try await store.record(
+            sourceText: "甲", translatedText: "A", sourceLanguage: .chinese, targetLanguage: .english)
+        _ = try await store.record(
+            sourceText: "甲", translatedText: "A", sourceLanguage: .chinese, targetLanguage: .english)
+        let marked = try await store.markKept(sourceText: "甲", translatedText: "A")
+        let id = try XCTUnwrap(marked)
+        let kept = try await store.load(retention: .forever).filter(\.kept)
+        XCTAssertEqual(kept.map(\.id), [id])
+
+        let missing = try await store.markKept(sourceText: "乙", translatedText: "B")
+        XCTAssertNil(missing)
+        let later = try await store.record(
+            sourceText: "乙", translatedText: "B", sourceLanguage: .chinese, targetLanguage: .english)
+        XCTAssertEqual(later?.kept, true)
+    }
+
     func testMarkdownExportGroupsByDateAndEscapesCells() {
         let entries = [
             TranslationHistoryEntry(
@@ -243,7 +262,7 @@ final class TranslationHistoryTests: XCTestCase {
 
         let output = TranslationHistoryExporter.markdown(entries, language: .chinese)
 
-        XCTAssertTrue(output.contains("| 序号 | 原文 | 译文 |"))
+        XCTAssertTrue(output.contains("| 序号 | 原文 | 译文 | 留下 |"))
         XCTAssertTrue(output.contains("first\\|line<br>second"))
         XCTAssertFalse(output.contains("条"))
     }

@@ -205,6 +205,9 @@ struct ReplaceShortcut: Equatable, Sendable {
     static let vKeyCode: UInt32 = 0x09
     static let optionShiftV = ReplaceShortcut(
         keyCode: vKeyCode, carbonModifiers: optionKeyFlag | shiftKeyFlag)
+    static let pKeyCode: UInt32 = 0x23
+    static let controlShiftP = ReplaceShortcut(
+        keyCode: pKeyCode, carbonModifiers: controlKeyFlag | shiftKeyFlag)
 
     var displayString: String {
         var parts = ""
@@ -409,6 +412,18 @@ struct ReplaceShortcut: Equatable, Sendable {
             onClipboardSettingsChanged?()
         }
     }
+    @Published var pauseShortcut: ReplaceShortcut {
+        didSet {
+            persistShortcut(pauseShortcut, keyCodeKey: "pauseShortcutKeyCode", modifiersKey: "pauseShortcutModifiers")
+        }
+    }
+    /// One protected term per line. Empty lines and lines starting with # are ignored.
+    @Published var protectedTermsText: String {
+        didSet {
+            defaults.set(protectedTermsText, forKey: "protectedTermsText")
+            onProtectedTermsChanged?()
+        }
+    }
     @Published var autoUpdateEnabled: Bool {
         didSet {
             defaults.set(autoUpdateEnabled, forKey: "autoUpdateEnabled")
@@ -435,6 +450,7 @@ struct ReplaceShortcut: Equatable, Sendable {
     /// Reloads and immediately prunes local history after the user shortens
     /// the selected retention period.
     var onHistoryRetentionChanged: (() -> Void)?
+    var onProtectedTermsChanged: (() -> Void)?
     private let defaults = UserDefaults.standard
 
     init() {
@@ -509,6 +525,10 @@ struct ReplaceShortcut: Equatable, Sendable {
         clipboardShortcut = Self.loadShortcut(
             defaults: defaults, keyCodeKey: "clipboardShortcutKeyCode", modifiersKey: "clipboardShortcutModifiers",
             fallback: .optionShiftV)
+        pauseShortcut = Self.loadShortcut(
+            defaults: defaults, keyCodeKey: "pauseShortcutKeyCode", modifiersKey: "pauseShortcutModifiers",
+            fallback: .controlShiftP)
+        protectedTermsText = defaults.string(forKey: "protectedTermsText") ?? ProtectedTermList.builtInText
         excludedBundleIDs = Set(
             defaults.stringArray(forKey: "excludedBundleIDs") ?? [
                 "com.agilebits.onepassword7", "com.apple.keychainaccess", "com.apple.dt.Xcode", "com.openai.codex",
@@ -534,6 +554,9 @@ struct ReplaceShortcut: Equatable, Sendable {
         }
         if defaults.object(forKey: "speechEnabled") == nil {
             defaults.set(speechEnabled, forKey: "speechEnabled")
+        }
+        if defaults.object(forKey: "protectedTermsText") == nil {
+            defaults.set(protectedTermsText, forKey: "protectedTermsText")
         }
         migrateLegacyAPIKeysToKeychain()
     }

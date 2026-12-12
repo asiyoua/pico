@@ -6,6 +6,7 @@ enum TranslationHotKeyAction: UInt32, CaseIterable {
     case copy = 2
     case translate = 3
     case clipboard = 4
+    case pause = 5
 }
 
 @MainActor

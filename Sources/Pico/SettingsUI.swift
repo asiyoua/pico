@@ -87,9 +87,8 @@ struct TipRow: View {
     }
 }
 
-/// Small helper for picker-style trailing controls with a fixed width.
+/// Trailing menu that hugs its longest option instead of a fixed width.
 struct TrailingPicker<Selection: Hashable, Options: View>: View {
-    var width: CGFloat = 180
     @Binding var selection: Selection
     @ViewBuilder var content: () -> Options
 
@@ -98,8 +97,9 @@ struct TrailingPicker<Selection: Hashable, Options: View>: View {
             content()
         }
         .labelsHidden()
+        .pickerStyle(.menu)
         .controlSize(.regular)
-        .frame(width: width)
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -291,6 +291,8 @@ struct LLMModelEditor: View {
                                 Text(L10n.providerName(provider, language)).tag(provider)
                             }
                         }
+                        .labelsHidden()
+                        .fixedSize(horizontal: true, vertical: false)
                         .onChange(of: draft.provider) { _, provider in
                             if draft.baseURL.isEmpty || draft.baseURL == LLMProvider.openAICompatible.defaultBaseURL {
                                 draft.baseURL = provider.defaultBaseURL
@@ -576,6 +578,8 @@ struct SettingsView: View {
     @State private var localModelProbeNonce = 0
     @State private var historyExportMessage: String?
     @State private var showingClearHistoryConfirmation = false
+    @State private var showKeptOnly = false
+    @State private var protectedTermsImportError: String?
 
     init(state: AppState) {
         self.state = state
@@ -713,6 +717,12 @@ struct SettingsView: View {
                         get: { state.enabled },
                         set: { _ in state.toggle() }))
                 }
+                SettingsRow(label: L10n.pauseShortcut(lang)) {
+                    ShortcutRecorderButton(
+                        language: lang,
+                        shortcut: settings.pauseShortcut,
+                        onCommit: { state.setPauseShortcut($0) })
+                }
                 SettingsRow(label: L10n.launchAtLogin(lang), divider: false) {
                     smallToggle($state.settings.launchAtLogin)
                 }
@@ -733,7 +743,7 @@ struct SettingsView: View {
             }
             SettingsGroup(title: L10n.groupLanguageTitle(lang)) {
                 SettingsRow(label: L10n.interfaceLanguage(lang)) {
-                    TrailingPicker(width: 160, selection: $settings.uiLanguage) {
+                    TrailingPicker(selection: $settings.uiLanguage) {
                         ForEach(UILanguage.allCases) { language in
                             Text(language.pickerLabel).tag(language)
                         }
@@ -763,7 +773,7 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 20) {
             SettingsGroup(title: L10n.groupEngineTitle(lang)) {
                 SettingsRow(label: L10n.translationBackend(lang)) {
-                    TrailingPicker(width: 200, selection: $settings.translationBackend) {
+                    TrailingPicker(selection: $settings.translationBackend) {
                         ForEach(TranslationBackend.allCases) { backend in
                             Text(backend.displayName(for: lang)).tag(backend)
                         }
@@ -778,9 +788,31 @@ struct SettingsView: View {
                     }
                 }
             }
+            SettingsGroup(title: L10n.protectedTerms(lang)) {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextEditor(text: $settings.protectedTermsText)
+                        .font(.body.monospaced())
+                        .frame(minHeight: 120)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
+                    HStack {
+                        Text(L10n.protectedTermsHint(lang))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(L10n.importProtectedTerms(lang)) { importProtectedTerms() }
+                            .controlSize(.small)
+                    }
+                    if let protectedTermsImportError {
+                        Text(protectedTermsImportError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+                .padding(12)
+            }
             SettingsGroup(title: L10n.groupLanguagesTitle(lang)) {
                 SettingsRow(label: L10n.sourceLanguage(lang)) {
-                    TrailingPicker(width: 160, selection: Binding(
+                    TrailingPicker(selection: Binding(
                         get: { settings.sourceLanguage },
                         set: { source in
                             settings.sourceLanguage = source
@@ -794,7 +826,7 @@ struct SettingsView: View {
                     }
                 }
                 SettingsRow(label: L10n.targetLanguage(lang)) {
-                    TrailingPicker(width: 160, selection: $settings.targetLanguage) {
+                    TrailingPicker(selection: $settings.targetLanguage) {
                         ForEach(Language.allCases.filter { $0 != settings.sourceLanguage }) { language in
                             Text(languageName(language)).tag(language)
                         }
@@ -803,7 +835,7 @@ struct SettingsView: View {
             }
             SettingsGroup(title: L10n.groupLiveInputTitle(lang)) {
                 SettingsRow(label: L10n.translationSpeed(lang)) {
-                    TrailingPicker(width: 160, selection: Binding(
+                    TrailingPicker(selection: Binding(
                         get: { state.settings.translationSpeed },
                         set: {
                             state.settings.translationSpeed = $0
@@ -815,7 +847,7 @@ struct SettingsView: View {
                     }
                 }
                 SettingsRow(label: L10n.translationTiming(lang), divider: settings.translationTiming == .shortcut) {
-                    TrailingPicker(width: 160, selection: Binding(
+                    TrailingPicker(selection: Binding(
                         get: { settings.translationTiming },
                         set: { state.setTranslationTiming($0) })) {
                         ForEach(TranslationTiming.allCases, id: \.self) { mode in
@@ -893,7 +925,7 @@ struct SettingsView: View {
                     // 触发方式选择器必须常显：默认是快捷键模式，
                     // 若只在自动监听模式下渲染，新用户没有入口切过去。
                     SettingsRow(label: L10n.clipboardTrigger(lang), divider: settings.clipboardTriggerMode == .hotkey) {
-                        TrailingPicker(width: 160, selection: $settings.clipboardTriggerMode) {
+                        TrailingPicker(selection: $settings.clipboardTriggerMode) {
                             ForEach(ClipboardTriggerMode.allCases, id: \.self) { mode in
                                 Text(mode.displayName(for: lang)).tag(mode)
                             }
@@ -1072,7 +1104,7 @@ struct SettingsView: View {
             }
             SettingsGroup(title: L10n.groupAppearance(lang)) {
                 SettingsRow(label: L10n.textSize(lang)) {
-                    TrailingPicker(width: 160, selection: Binding(
+                    TrailingPicker(selection: Binding(
                         get: { settings.textSize },
                         set: {
                             settings.textSize = $0
@@ -1115,7 +1147,7 @@ struct SettingsView: View {
                     }
                 }
                 SettingsRow(label: L10n.overlayTheme(lang)) {
-                    TrailingPicker(width: 160, selection: Binding(
+                    TrailingPicker(selection: Binding(
                         get: { settings.overlayTheme },
                         set: {
                             settings.overlayTheme = $0
@@ -1127,7 +1159,7 @@ struct SettingsView: View {
                     }
                 }
                 SettingsRow(label: L10n.overlaySurface(lang), divider: false) {
-                    TrailingPicker(width: 160, selection: Binding(
+                    TrailingPicker(selection: Binding(
                         get: { settings.overlaySurface },
                         set: {
                             settings.overlaySurface = $0
@@ -1141,7 +1173,7 @@ struct SettingsView: View {
             }
             SettingsGroup(title: L10n.groupBehavior(lang)) {
                 SettingsRow(label: L10n.newTranslationBehavior(lang)) {
-                    TrailingPicker(width: 160, selection: Binding(
+                    TrailingPicker(selection: Binding(
                         get: { settings.overlayBehavior },
                         set: {
                             settings.overlayBehavior = $0
@@ -1194,8 +1226,11 @@ struct SettingsView: View {
     private var historyPage: some View {
         VStack(alignment: .leading, spacing: 20) {
             SettingsGroup(title: L10n.groupHistoryTitle(lang)) {
+                SettingsRow(label: L10n.historyKeptOnly(lang)) {
+                    smallToggle($showKeptOnly)
+                }
                 SettingsRow(label: L10n.historyRetention(lang)) {
-                    TrailingPicker(width: 160, selection: Binding(
+                    TrailingPicker(selection: Binding(
                         get: { settings.historyRetention },
                         set: { settings.historyRetention = $0 })) {
                         ForEach(HistoryRetention.allCases) { retention in
@@ -1216,6 +1251,7 @@ struct SettingsView: View {
                         } label: {
                             Label(L10n.historyExport(lang), systemImage: "square.and.arrow.up")
                         }
+                        .fixedSize()
                     }
                     .confirmationDialog(
                         L10n.historyClearConfirm(lang),
@@ -1239,8 +1275,8 @@ struct SettingsView: View {
                 Text(errorMessage)
                     .font(.caption)
                     .foregroundStyle(.red)
-            } else if history.entries.isEmpty {
-                Text(L10n.historyEmpty(lang))
+            } else if visibleHistoryEntries.isEmpty {
+                Text(showKeptOnly ? L10n.historyKeptEmpty(lang) : L10n.historyEmpty(lang))
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 12)
             } else {
@@ -1271,10 +1307,17 @@ struct SettingsView: View {
 
                 ForEach(Array(group.entries.enumerated()), id: \.element.id) { index, entry in
                     HStack(alignment: .top, spacing: 12) {
-                        Text("\(index + 1)")
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                            .frame(width: 42, alignment: .trailing)
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text("\(index + 1)")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                            if entry.kept {
+                                Text(L10n.historyKept(lang))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(width: 42, alignment: .trailing)
                         Text(entry.sourceText)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1289,10 +1332,30 @@ struct SettingsView: View {
         }
     }
 
+    private var visibleHistoryEntries: [TranslationHistoryEntry] {
+        showKeptOnly ? history.entries.filter(\.kept) : history.entries
+    }
+
+    private func importProtectedTerms() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.plainText]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let text = try String(contentsOf: url, encoding: .utf8)
+            settings.protectedTermsText = ProtectedTermList.merge(
+                existing: settings.protectedTermsText, imported: text)
+            protectedTermsImportError = nil
+        } catch {
+            protectedTermsImportError = L10n.protectedTermsImportFailed(lang)
+        }
+    }
+
     private var historyDayGroups: [HistoryDayGroup] {
         let calendar = Calendar.current
         var groups: [HistoryDayGroup] = []
-        for entry in history.entries {
+        for entry in visibleHistoryEntries {
             let day = calendar.startOfDay(for: entry.createdAt)
             if let last = groups.indices.last, calendar.isDate(groups[last].day, inSameDayAs: day) {
                 groups[last].entries.append(entry)

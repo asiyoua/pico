@@ -87,30 +87,42 @@ public struct SentenceExtractor: Sendable {
     static let terminators: Set<Character> = sentencePunctuation.union(["\n"])
 
     public init() {}
-    public func extract(from snapshot: TextSnapshot, maxLength: Int = 300) -> String {
+    public func extract(from snapshot: TextSnapshot, terms: [String] = [], maxLength: Int = 300) -> String {
         let text = snapshot.text
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        let spans = ProtectedTermMatcher.spans(in: text, terms: terms)
         var caret = Self.caretIndex(in: text, selectedRange: snapshot.selectedRange)
         if caret > text.startIndex {
             let previous = text.index(before: caret)
-            if Self.terminators.contains(text[previous]) {
+            if Self.breaksSentence(text, at: previous, spans: spans) {
                 caret = previous
             }
         }
-        var result = Self.fragment(in: text, caret: caret)
+        var result = Self.fragment(in: text, caret: caret, spans: spans)
         if !Self.isUsable(result) {
-            result = Self.previousUsableSentence(in: text, before: caret) ?? result
+            result = Self.previousUsableSentence(in: text, before: caret, spans: spans) ?? result
         }
         if result.count > maxLength { result = String(result.suffix(maxLength)) }
         return result
     }
 
-    public func isComplete(_ snapshot: TextSnapshot) -> Bool {
+    public func isComplete(_ snapshot: TextSnapshot, terms: [String] = []) -> Bool {
         let text = snapshot.text
         guard !text.isEmpty else { return false }
         let caret = Self.caretIndex(in: text, selectedRange: snapshot.selectedRange)
         guard caret > text.startIndex else { return false }
-        return Self.terminators.contains(text[text.index(before: caret)])
+        let spans = ProtectedTermMatcher.spans(in: text, terms: terms)
+        return Self.breaksSentence(text, at: text.index(before: caret), spans: spans)
+    }
+
+    /// A period inside a protected term, such as `llama.cpp`, is part of the
+    /// name. It does not end the sentence.
+    private static func breaksSentence(
+        _ text: String, at index: String.Index, spans: [Range<String.Index>]
+    ) -> Bool {
+        guard terminators.contains(text[index]) else { return false }
+        if text[index] == ".", spans.contains(where: { $0.contains(index) }) { return false }
+        return true
     }
 
     private static func caretIndex(in text: String, selectedRange: NSRange?) -> String.Index {
@@ -119,33 +131,37 @@ public struct SentenceExtractor: Sendable {
         return String.Index(utf16Offset: offset, in: text)
     }
 
-    private static func fragment(in text: String, caret: String.Index) -> String {
+    private static func fragment(
+        in text: String, caret: String.Index, spans: [Range<String.Index>]
+    ) -> String {
         var start = caret
         while start > text.startIndex {
             let previous = text.index(before: start)
-            if terminators.contains(text[previous]) { break }
+            if breaksSentence(text, at: previous, spans: spans) { break }
             start = previous
         }
         var end = caret
-        while end < text.endIndex, !terminators.contains(text[end]) {
+        while end < text.endIndex, !breaksSentence(text, at: end, spans: spans) {
             end = text.index(after: end)
         }
-        if end < text.endIndex, sentencePunctuation.contains(text[end]) {
+        if end < text.endIndex, sentencePunctuation.contains(text[end]), breaksSentence(text, at: end, spans: spans) {
             end = text.index(after: end)
         }
         return String(text[start..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func previousUsableSentence(in text: String, before caret: String.Index) -> String? {
+    private static func previousUsableSentence(
+        in text: String, before caret: String.Index, spans: [Range<String.Index>]
+    ) -> String? {
         var probe = caret
         while probe > text.startIndex {
             let previous = text.index(before: probe)
-            if terminators.contains(text[previous]) {
+            if breaksSentence(text, at: previous, spans: spans) {
                 var inPrevious = previous
                 if inPrevious > text.startIndex {
                     inPrevious = text.index(before: inPrevious)
                 }
-                let candidate = fragment(in: text, caret: inPrevious)
+                let candidate = fragment(in: text, caret: inPrevious, spans: spans)
                 return isUsable(candidate) ? candidate : nil
             }
             probe = previous
@@ -286,10 +302,12 @@ public struct LanguageTextDetector: Sendable {
 }
 
 enum ShortcutSnapshotRecovery {
-    static func resolve(live: TextSnapshot, lastGoodText: String?, sourceLanguage: Language = .chinese) -> TextSnapshot {
+    static func resolve(
+        live: TextSnapshot, lastGoodText: String?, sourceLanguage: Language = .chinese, terms: [String] = []
+    ) -> TextSnapshot {
         let extractor = SentenceExtractor()
         let detector = LanguageTextDetector()
-        if detector.contains(extractor.extract(from: live), language: sourceLanguage) {
+        if detector.contains(extractor.extract(from: live, terms: terms), language: sourceLanguage) {
             return live
         }
         guard let lastGoodText else { return live }
@@ -300,7 +318,9 @@ enum ShortcutSnapshotRecovery {
             selectedRange: NSRange(location: (lastGoodText as NSString).length, length: 0),
             fieldFrame: live.fieldFrame,
             timestamp: live.timestamp)
-        guard detector.contains(extractor.extract(from: recovered), language: sourceLanguage) else { return live }
+        guard detector.contains(extractor.extract(from: recovered, terms: terms), language: sourceLanguage) else {
+            return live
+        }
         return recovered
     }
 }
@@ -311,10 +331,12 @@ public actor TranslationCoordinator {
     private var targetLanguage: Language
     private var generation = 0
     private var task: Task<String, Error>?
+    private var protectedTerms: [String] = []
     private struct CacheKey: Hashable, Sendable {
         let text: String
         let source: Language
         let target: Language
+        let terms: [String]
     }
     private var cache: [CacheKey: String] = [:]
     private var cacheOrder: [CacheKey] = []
@@ -335,6 +357,12 @@ public actor TranslationCoordinator {
         generation += 1
         task?.cancel()
         task = nil
+    }
+
+    public func setProtectedTerms(_ terms: [String]) {
+        guard protectedTerms != terms else { return }
+        protectedTerms = terms
+        clearCache()
     }
 
     public func clearCache() {
@@ -366,9 +394,15 @@ public actor TranslationCoordinator {
         generation += 1
         let current = generation
         task?.cancel()
-        let cacheKey = CacheKey(text: key, source: source, target: target)
+        let terms = protectedTerms
+        let cacheKey = CacheKey(text: key, source: source, target: target, terms: terms)
         if let cached = cache[cacheKey] { return .translated(cached) }
-        let newTask = Task { try await engine.translate(key, from: source, to: target) }
+        let engine = engine
+        let newTask = Task {
+            try await ProtectedTermShield.preserving(key, terms: terms) { piece in
+                try await engine.translate(piece, from: source, to: target)
+            }
+        }
         task = newTask
         do {
             let value = try await newTask.value

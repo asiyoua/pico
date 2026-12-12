@@ -3,6 +3,21 @@ import XCTest
 @testable import Pico
 
 final class SentenceExtractorTests: XCTestCase {
+    func testProtectedTermKeepsTheDotInsideTheName() {
+        let text = "我在用 llama.cpp 跑模型。"
+        let snapshot = TextSnapshot(
+            pid: 1, bundleIdentifier: nil, text: text,
+            selectedRange: NSRange(location: (text as NSString).length, length: 0))
+        XCTAssertEqual(
+            SentenceExtractor().extract(from: snapshot, terms: ["llama.cpp"]),
+            "我在用 llama.cpp 跑模型。")
+        XCTAssertFalse(SentenceExtractor().isComplete(
+            TextSnapshot(
+                pid: 1, bundleIdentifier: nil, text: "llama.cpp",
+                selectedRange: NSRange(location: ("llama.cpp" as NSString).length, length: 0)),
+            terms: ["llama.cpp"]))
+    }
+
     func testExtractsSentenceAtCursor() {
         let text = "第一句话。第二句话正在输入。第三句"
         let cursor = (text as NSString).range(of: "第二句话正在输入").location + 3

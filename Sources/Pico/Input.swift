@@ -36,6 +36,7 @@ public struct InputSessionID: Hashable, Sendable {
     var isEnabled = true
     var sourceLanguage: Language = .chinese
     var excludedBundleIDs: Set<String> = []
+    var protectedTerms: [String] = []
     var delayMilliseconds: Int {
         get {
             Int(
@@ -81,7 +82,7 @@ public struct InputSessionID: Hashable, Sendable {
             }
         case .completeSentence:
             debouncer.cancel()
-            if extractor.isComplete(snapshot) {
+            if extractor.isComplete(snapshot, terms: protectedTerms) {
                 emit(snapshot, session: session, screen: screen)
             }
         case .shortcut:
@@ -103,7 +104,7 @@ public struct InputSessionID: Hashable, Sendable {
     private func emit(
         _ snapshot: TextSnapshot, session: InputSessionID, screen: NSScreen?, force: Bool = false
     ) {
-        let sentence = extractor.extract(from: snapshot)
+        let sentence = extractor.extract(from: snapshot, terms: protectedTerms)
         DiagnosticLog.write(
             "debounce fired sentenceLength=\(sentence.count) source=\(sourceLanguage.rawValue) matches=\(detector.contains(sentence, language: sourceLanguage))")
         logger.info(
@@ -128,6 +129,7 @@ public struct InputSessionID: Hashable, Sendable {
     var onSnapshot: ((TextSnapshot, InputSessionID, NSScreen?) -> Void)?
     var excludedBundleIDs: Set<String> = []
     var sourceLanguage: Language = .chinese
+    var protectedTerms: [String] = []
     var onFocusChanged: (() -> Void)?
     private var appObserver: NSObjectProtocol?, elementObserver: AXObserver?, pollTimer: Timer?, focused: AXUIElement?,
         lastText: String?, lastGoodText: String?, lastSelectedRange: NSRange?, session = InputSessionID(pid: 0)
@@ -338,7 +340,7 @@ public struct InputSessionID: Hashable, Sendable {
         let live = captured?.snapshot ?? TextSnapshot(
             pid: session.pid, bundleIdentifier: nil, text: "", selectedRange: nil)
         let resolved = ShortcutSnapshotRecovery.resolve(
-            live: live, lastGoodText: lastGoodText, sourceLanguage: sourceLanguage)
+            live: live, lastGoodText: lastGoodText, sourceLanguage: sourceLanguage, terms: protectedTerms)
         guard !resolved.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return (resolved, captured?.session ?? session, captured?.screen ?? NSScreen.main)
     }

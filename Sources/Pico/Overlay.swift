@@ -15,8 +15,10 @@ private struct WindowDragCatcherRepresentable: NSViewRepresentable {
     /// 自动隐藏的看门狗不依赖悬停事件。
     var onInitialHoverSync: ((Bool) -> Void)?
     var excludesHandle: Bool
-    /// 钉住按钮当前是否可见（悬停或已钉住）：可见时头部命中区让位三键
+    /// 钉住按钮当前是否可见（悬停或已钉住）：可见时头部命中区再让出一键
     var pinChipVisible: Bool
+    /// 「留下」在有原文的卡片上常显，命中区要比只有复制和关闭时更宽
+    var keepChipVisible: Bool
 
     func makeNSView(context: Context) -> WindowDragCatcherView {
         let view = WindowDragCatcherView()
@@ -24,6 +26,7 @@ private struct WindowDragCatcherRepresentable: NSViewRepresentable {
         view.onInitialHoverSync = onInitialHoverSync
         view.excludesHandle = excludesHandle
         view.pinChipVisible = pinChipVisible
+        view.keepChipVisible = keepChipVisible
         return view
     }
 
@@ -32,6 +35,7 @@ private struct WindowDragCatcherRepresentable: NSViewRepresentable {
         nsView.onInitialHoverSync = onInitialHoverSync
         nsView.excludesHandle = excludesHandle
         nsView.pinChipVisible = pinChipVisible
+        nsView.keepChipVisible = keepChipVisible
     }
 }
 
@@ -40,6 +44,7 @@ final class WindowDragCatcherView: NSView {
     var onInitialHoverSync: ((Bool) -> Void)?
     var excludesHandle = false
     var pinChipVisible = false
+    var keepChipVisible = false
     private var startMouse: CGPoint?
     private var startOrigin: CGPoint?
     private var scrollTarget: NSScrollView?
@@ -95,9 +100,10 @@ final class WindowDragCatcherView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
         let width = bounds.width, height = bounds.height
-        // 三键（钉住/复制/关闭）都在右上：悬停浮现钉住键后让位 104pt，
-        // 平时只让位复制/关闭的 70pt
-        let chipsWidth: CGFloat = pinChipVisible ? 104 : 70
+        // 右上角按钮都要穿透拖拽层。复制+关闭 70pt；「留下」常显再加 42pt；
+        // 钉住键只在悬停或已钉住时出现，再加 34pt。
+        var chipsWidth: CGFloat = keepChipVisible ? 112 : 70
+        if pinChipVisible { chipsWidth += 34 }
         if local.x >= width - chipsWidth, local.y >= height - 36 { return nil }
         if excludesHandle,
             local.x >= width / 2 - 40, local.x <= width / 2 + 40,
@@ -270,10 +276,16 @@ struct TranslationOverlayView: View {
     var onResizeEnd: (CGFloat) -> Void = { _ in }
     /// 钉住/解除钉住当前卡片。
     var onTogglePin: () -> Void = {}
+    /// 有原文时才显示「留下」。点一下把这一对原文和译文标进历史。
+    var showsKeep: Bool = false
+    var contentKept: Bool = false
+    var keepTitle: String = "留下"
+    var onKeep: () -> Void = {}
 
     @State private var closeHovered = false
     @State private var copyHovered = false
     @State private var copied = false
+    @State private var keepHovered = false
     @State private var pinHovered = false
     @State private var handleHovered = false
     @State private var handlePressed = false
@@ -307,6 +319,19 @@ struct TranslationOverlayView: View {
                 .opacity(cardHovered || contentPinned ? 1 : 0)
                 .onHover { pinHovered = $0 }
                 .accessibilityLabel(Text("Pin"))
+                if showsKeep {
+                    Button(action: onKeep) {
+                        Text(keepTitle)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(
+                                contentKept ? theme.accentColor : (keepHovered ? Color.primary : Color.secondary))
+                            .frame(width: 40, height: 22)
+                            .background(chipBackground(highlighted: keepHovered || contentKept))
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { keepHovered = $0 }
+                    .accessibilityLabel(Text(keepTitle))
+                }
                 Button(action: copyTapped) {
                     Image(systemName: copied ? "checkmark" : "doc.on.doc")
                         .font(.system(size: 10, weight: .medium))
@@ -346,7 +371,8 @@ struct TranslationOverlayView: View {
             },
             onInitialHoverSync: { cardHovered = $0 },
             excludesHandle: textHeightLimit != nil,
-            pinChipVisible: cardHovered || contentPinned) }
+            pinChipVisible: cardHovered || contentPinned,
+            keepChipVisible: showsKeep) }
         .overlay(alignment: .bottom) {
             if textHeightLimit != nil { resizeHandle }
         }
@@ -464,6 +490,9 @@ final class OverlayPanel: NSPanel {
         var isPinned = false
         /// 钉住（不自动隐藏，关闭才消失）；与 isPinned（位置保持）语义不同
         var contentPinned = false
+        /// 浮窗上点过「留下」。译文一变就清掉，避免旧标记贴到新句子上。
+        var kept = false
+        var sourceText = ""
         var usesAnchor = false
         var hideTask: Task<Void, Never>?
         /// Lets us detach the didMove observer when the entry goes away.
@@ -536,6 +565,9 @@ final class OverlayPanel: NSPanel {
     /// Invoked after the overlay's copy button writes text to the pasteboard,
     /// so the owner can resync its clipboard watcher and avoid a feedback loop.
     var onCopyToPasteboard: ((String) -> Void)?
+    /// 浮窗「留下」：把这一对原文和译文交给历史。
+    var onKeepSentence: ((String, String) -> Void)?
+    var interfaceLanguage: UILanguage = .chinese
     /// Recreates every panel's content so theme/surface changes apply to
     /// overlays that are already on screen.
     func refreshAppearance() {
@@ -546,13 +578,15 @@ final class OverlayPanel: NSPanel {
         relayout()
     }
     func show(_ text: String, on screen: NSScreen?) { show(text, key: UUID().uuidString, on: screen) }
-    func show(_ text: String, key: String, on screen: NSScreen?, avoid: NSRect? = nil) {
+    func show(_ text: String, key: String, on screen: NSScreen?, avoid: NSRect? = nil, source: String = "") {
         guard !text.isEmpty else {
             hideUnpinned()
             return
         }
         if let existing = entries.first(where: { $0.key == key }) {
+            if existing.text != text || existing.sourceText != source { existing.kept = false }
             existing.text = text
+            existing.sourceText = source
             existing.screen = screen ?? existing.screen ?? NSScreen.main
             existing.avoid = avoid
             installContent(for: existing)
@@ -587,6 +621,7 @@ final class OverlayPanel: NSPanel {
         panel.alphaValue = CGFloat(min(max(cardOpacity, 0.3), 1))
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         let entry = Entry(id: id, key: key, panel: panel, screen: target, avoid: avoid, text: text)
+        entry.sourceText = source
         entry.moveObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didMoveNotification, object: panel, queue: .main
         ) { [weak self, weak panel] _ in
@@ -698,7 +733,22 @@ final class OverlayPanel: NSPanel {
             },
             onTogglePin: { [weak self] in
                 self?.togglePin(of: id)
+            },
+            showsKeep: !(entry?.sourceText ?? "").isEmpty,
+            contentKept: entry?.kept ?? false,
+            keepTitle: L10n.historyKept(interfaceLanguage),
+            onKeep: { [weak self] in
+                self?.keep(id)
             })
+    }
+
+    /// 把当前卡片的原文和译文标成留下，并立刻换上已留下的颜色。
+    private func keep(_ id: UUID) {
+        guard let entry = entries.first(where: { $0.id == id }) else { return }
+        guard !entry.sourceText.isEmpty, !entry.kept else { return }
+        entry.kept = true
+        onKeepSentence?(entry.sourceText, entry.text)
+        installContent(for: entry)
     }
 
     private func screenForEntry(_ id: UUID) -> NSScreen? {

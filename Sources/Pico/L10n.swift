@@ -201,6 +201,30 @@ enum L10n {
     static func historyOriginal(_ lang: UILanguage) -> String { lang == .chinese ? "原文" : "Original" }
     static func historyTranslation(_ lang: UILanguage) -> String { lang == .chinese ? "译文" : "Translation" }
     static func historyIndex(_ lang: UILanguage) -> String { lang == .chinese ? "序号" : "No." }
+    static func historyKept(_ lang: UILanguage) -> String { lang == .chinese ? "留下" : "Kept" }
+    static func historyKeptOnly(_ lang: UILanguage) -> String {
+        lang == .chinese ? "只看留下的" : "Kept only"
+    }
+    static func historyKeptEmpty(_ lang: UILanguage) -> String {
+        lang == .chinese ? "点过「留下」，或者写回输入框的句子，会出现在这里。" : "Sentences you keep, or write back into the field, show up here."
+    }
+    static func pauseShortcut(_ lang: UILanguage) -> String {
+        lang == .chinese ? "暂停快捷键" : "Pause Shortcut"
+    }
+    static func protectedTerms(_ lang: UILanguage) -> String {
+        lang == .chinese ? "不翻译的词" : "Words to Keep"
+    }
+    static func protectedTermsHint(_ lang: UILanguage) -> String {
+        lang == .chinese
+            ? "这些词会原样留在译文里。每行一个。软件已经放了一批，你可以直接改，也可以导入文本文件。"
+            : "These words stay as written. One per line. Pico starts with a set you can edit, and you can import a text file."
+    }
+    static func importProtectedTerms(_ lang: UILanguage) -> String {
+        lang == .chinese ? "导入" : "Import"
+    }
+    static func protectedTermsImportFailed(_ lang: UILanguage) -> String {
+        lang == .chinese ? "这个文件读不了，请换成 UTF-8 文本。" : "Pico could not read that file. Use a UTF-8 text file."
+    }
     static func historyExport(_ lang: UILanguage) -> String { lang == .chinese ? "导出历史记录" : "Export History" }
     static func historyExportMarkdown(_ lang: UILanguage) -> String { lang == .chinese ? "导出 Markdown" : "Export Markdown" }
     static func historyExportExcel(_ lang: UILanguage) -> String { lang == .chinese ? "导出 Excel" : "Export Excel" }

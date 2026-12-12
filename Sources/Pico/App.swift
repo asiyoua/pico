@@ -27,7 +27,9 @@ struct MenuBarMenu: View {
 
     var body: some View {
         let lang = settings.uiLanguage
-        Button(state.enabled ? L10n.pause(lang) : L10n.resume(lang)) { state.toggle() }
+        Button("\(state.enabled ? L10n.pause(lang) : L10n.resume(lang)) \(settings.pauseShortcut.displayString)") {
+            state.toggle()
+        }
         Divider()
         Button(L10n.menuSettings(lang)) { state.presentSettings() }
         Button(L10n.quit(lang)) { NSApp.terminate(nil) }
@@ -165,12 +167,18 @@ struct MenuBarMenu: View {
         settings.onTranslationSettingsChanged = { [weak self] in self?.applyTranslationSettings() }
         settings.onClipboardSettingsChanged = { [weak self] in self?.applyClipboardSettings() }
         settings.onAutoUpdateChanged = { [weak self] in self?.autoUpdater.startMonitoring() }
+        overlay.interfaceLanguage = settings.uiLanguage
         overlay.onCopyToPasteboard = { [weak self] _ in self?.pasteboardWatcher.resyncBaseline() }
+        overlay.onKeepSentence = { [weak self] source, translation in
+            self?.history.markKept(sourceText: source, translatedText: translation)
+        }
         pasteboardWatcher.onCopy = { [weak self] text in self?.translateCopiedText(text, autoTriggered: true) }
         settings.onHistoryRetentionChanged = { [weak self] in
             guard let self else { return }
             self.history.reload(retention: self.settings.historyRetention)
         }
+        settings.onProtectedTermsChanged = { [weak self] in self?.applyProtectedTerms() }
+        applyProtectedTerms()
         input.onSentence = { [weak self] text, sentenceKey, session, screen, snapshot in
             self?.translate(text, sentenceKey: sentenceKey, session: session, screen: screen, snapshot: snapshot)
         }
@@ -215,6 +223,7 @@ struct MenuBarMenu: View {
             case .copy: self?.handleCopyHotKey()
             case .translate: self?.handleTranslateHotKey()
             case .clipboard: self?.handleClipboardHotKey()
+            case .pause: self?.toggle()
             }
         }
         refreshHotKeys()
@@ -415,6 +424,8 @@ struct MenuBarMenu: View {
 
     func updateSettingsWindowTitle() {
         settingsWindow?.title = L10n.settingsWindowTitle(settings.uiLanguage)
+        overlay.interfaceLanguage = settings.uiLanguage
+        overlay.refreshAppearance()
     }
     private func presentWelcome() {
         DiagnosticLog.write("presentWelcome called")
@@ -477,6 +488,7 @@ struct MenuBarMenu: View {
         }
         pendingAction = PendingTranslationAction(
             text: nil,
+            sourceText: text,
             sourceWithTerminator: sourceWithTerminator,
             session: session,
             sentenceKey: sentenceKey,
@@ -531,7 +543,7 @@ struct MenuBarMenu: View {
             pendingAction?.text = result
         } else {
             pendingAction = PendingTranslationAction(
-                text: result, sourceWithTerminator: nil, session: session, sentenceKey: sentenceKey)
+                text: result, sourceText: sourceText, sourceWithTerminator: nil, session: session, sentenceKey: sentenceKey)
         }
         history.record(
             sourceText: sourceText,
@@ -541,7 +553,7 @@ struct MenuBarMenu: View {
             retention: settings.historyRetention)
         DiagnosticLog.write("translation result accepted length=\(result.count)")
         logger.info("translation result accepted length=\(result.count, privacy: .public)")
-        overlay.show(result, key: sentenceKey, on: screen, avoid: avoid)
+        overlay.show(result, key: sentenceKey, on: screen, avoid: avoid, source: sourceText)
         if speak { speakIfAllowed(result) }
         if pendingAction?.applyReplaceWhenReady == true { applyPendingReplace() }
         if pendingAction?.applyCopyWhenReady == true { applyPendingCopy() }
@@ -670,6 +682,20 @@ struct MenuBarMenu: View {
         hotKey.set(
             .clipboard,
             shortcut: enabled && settings.clipboardTranslationEnabled ? settings.clipboardShortcut : nil)
+        hotKey.set(.pause, shortcut: settings.pauseShortcut)
+    }
+
+    func setPauseShortcut(_ shortcut: ReplaceShortcut) {
+        settings.pauseShortcut = shortcut
+        refreshHotKeys()
+    }
+
+    func applyProtectedTerms() {
+        let terms = ProtectedTermList.parse(settings.protectedTermsText)
+        input.protectedTerms = terms
+        monitor.protectedTerms = terms
+        let coordinator = coordinator
+        Task { await coordinator.setProtectedTerms(terms) }
     }
 
     /// Keeps the pasteboard watcher and the clipboard hotkey in sync with the
@@ -718,7 +744,7 @@ struct MenuBarMenu: View {
         let sentenceKey = "clipboard:\(text)"
         currentSession = session
         pendingAction = PendingTranslationAction(
-            text: nil, sourceWithTerminator: nil, session: session, sentenceKey: sentenceKey)
+            text: nil, sourceText: text, sourceWithTerminator: nil, session: session, sentenceKey: sentenceKey)
         DiagnosticLog.write("clipboard translation requested length=\(text.count)")
         logger.info("clipboard translation requested length=\(text.count, privacy: .public)")
         let coordinator = coordinator
@@ -778,6 +804,7 @@ struct MenuBarMenu: View {
             let source = pending.sourceWithTerminator
         else { return }
         if monitor.replace(sourceWithTerminator: source, translation: translation) {
+            history.markKept(sourceText: pending.sourceText, translatedText: translation)
             pending.sourceWithTerminator = nil
             pending.applyReplaceWhenReady = false
             pendingAction = pending
@@ -805,6 +832,7 @@ struct MenuBarMenu: View {
 
 private struct PendingTranslationAction {
     var text: String?
+    var sourceText: String = ""
     var sourceWithTerminator: String?
     var session: InputSessionID
     var sentenceKey: String
@@ -815,6 +843,7 @@ private struct PendingTranslationAction {
 struct AboutView: View {
     var language: UILanguage = .chinese
     @ObservedObject var autoUpdater: AutoUpdateController
+    @State private var showingSupportSheet = false
 
     var body: some View {
         VStack(spacing: 14) {
@@ -823,10 +852,15 @@ struct AboutView: View {
             Text(L10n.productName(language)).font(.largeTitle.bold())
             Text(L10n.version(language)).foregroundStyle(.secondary)
             Text(L10n.aboutBody(language)).multilineTextAlignment(.center).foregroundStyle(.secondary)
-            Button(L10n.checkForUpdates(language)) {
-                autoUpdater.checkManually()
+            HStack(spacing: 10) {
+                Button(L10n.checkForUpdates(language)) {
+                    autoUpdater.checkManually()
+                }
+                .disabled(autoUpdater.isBusy)
+                Button(L10n.aboutSupportAuthor(language)) {
+                    showingSupportSheet = true
+                }
             }
-            .disabled(autoUpdater.isBusy)
             if let statusText = autoUpdater.statusText(for: language) {
                 Text(statusText).font(.caption).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -843,6 +877,9 @@ struct AboutView: View {
         }
         .padding(28)
         .frame(maxWidth: 420)
+        .sheet(isPresented: $showingSupportSheet) {
+            SupportAuthorSheet(language: language)
+        }
     }
 
     private func aboutLinkRow(label: String, title: String, urlString: String) -> some View {
@@ -855,6 +892,51 @@ struct AboutView: View {
                 Link(title, destination: url).font(.caption)
             }
         }
+    }
+}
+
+private struct SupportAuthorSheet: View {
+    let language: UILanguage
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Text(L10n.aboutSupportAuthor(language))
+                .font(.headline)
+            Text(L10n.supportSheetDesc(language))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            VStack(spacing: 10) {
+                Image("WeChatPayQR")
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: 196, height: 196)
+                Text(L10n.supportSheetQuote(language))
+                    .font(.caption)
+                    .foregroundStyle(Color(nsColor: .darkGray))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 196)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+            .padding(.bottom, 14)
+            .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color.black.opacity(0.08), lineWidth: 1)
+            }
+            Button(L10n.supportSheetClose(language)) {
+                dismiss()
+            }
+            .keyboardShortcut(.cancelAction)
+            .padding(.top, 2)
+        }
+        .padding(24)
+        .frame(width: 320)
     }
 }
 
