@@ -77,13 +77,21 @@ zsh Scripts/build-app.sh
 open Pico.app
 ```
 
-应用包、可执行文件与显示名统一为 Pico（Bundle ID 为 `com.asiyoua.pico`）。打包 DMG：
+### 打包 DMG
 
-```sh
-zsh Scripts/build-dmg.sh
-```
+使用 macOS 自带的磁盘镜像工具。以下命令按需选一个执行。
 
-对外公开分发建议配置 Developer ID 并公证（`CODESIGN_IDENTITY` / `NOTARY_PROFILE`）。本机构建优先使用名为 `Pico Dev` 的自签名证书，同一证书签名的更新不会触发辅助功能重新授权。
+| 用途 | 命令 |
+| --- | --- |
+| 重新构建并打包 | `zsh Scripts/build-dmg.sh` |
+| 单独构建试用版 | `zsh Scripts/build-dmg.sh --candidate` |
+| 封装刚验收过的项目根目录下的 Pico.app | `zsh Scripts/build-dmg.sh --from-app` |
+
+默认输出到 `dist/Pico-<版本>.dmg`，遇到同名文件会停止。试用版写入 `dist/candidate-<版本>.<随机串>/`。两个选项可以组合。复用应用时请确认它来自当前源码，脚本会比对应用信息和许可证，但无法判断源码是否在构建后改过。
+
+新应用签名验证通过后才会替换项目根目录下的 Pico.app。上一份应用保存在 `dist/build.<随机串>/`。打包脚本会只读挂载镜像，比对应用内容，验证签名、架构和安装链接，最后打印 SHA-256。脚本不会替换「应用程序」里的 Pico，也不会发布到 GitHub。
+
+本机构建默认使用 `Pico Dev` 自签名证书。公开分发建议使用 Developer ID 和 Apple 公证。可通过 `CODESIGN_IDENTITY` 指定签名身份，通过 `NOTARY_PROFILE` 指定公证配置。更换签名身份前需验证旧版本的更新和辅助功能授权。
 
 ## 图标生成
 

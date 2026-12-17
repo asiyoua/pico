@@ -4,6 +4,35 @@ import XCTest
 @testable import Pico
 
 final class MarkdownCardTests: XCTestCase {
+    func testHistoryRendersBilingualMarkdownAsOneText() {
+        for title in ["接棒角色", "Succeeding role"] {
+            let value = MarkdownCard.historyText("- **\(title)**: `01-Product` + `02-Review`")
+            XCTAssertEqual(String(value.characters), "• \(title): 01-Product + 02-Review")
+            XCTAssertTrue(value.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true })
+            XCTAssertTrue(value.runs.contains { $0.inlinePresentationIntent?.contains(.code) == true })
+        }
+    }
+
+    func testHistoryKeepsOrdinaryLineBreaksAndArithmetic() {
+        let text = "一行\n\n2*3*4 = 24\nfinal line"
+        XCTAssertEqual(String(MarkdownCard.historyText(text).characters), text)
+    }
+
+    func testHistoryKeepsLiteralCodeAndRemovesLinkDestination() {
+        let code = MarkdownCard.historyText("计算 `2**3`")
+        XCTAssertEqual(String(code.characters), "计算 2**3")
+        let link = MarkdownCard.historyText("[项目](https://example.com)")
+        XCTAssertEqual(String(link.characters), "项目")
+        XCTAssertTrue(link.runs.allSatisfy { $0.link == nil })
+        XCTAssertTrue(link.runs.contains { $0.swiftUI.underlineStyle != nil })
+    }
+
+    func testHistoryPreservesBlockOrderNumbersAndVerbatimCode() {
+        let text = "## 标题\n3. 甲\n5. 乙\n> 引用\n```swift\n**raw**\n2*3*4\n```"
+        let rendered = MarkdownCard.historyText(text)
+        XCTAssertEqual(String(rendered.characters), "标题\n3. 甲\n5. 乙\n│ 引用\n**raw**\n2*3*4")
+    }
+
     func testPlainChineseStaysPlainWithoutAnyMarkdownGuessing() {
         let document = MarkdownCard.parse("今天天气不错，适合出门散步。")
         XCTAssertFalse(document.isMarkdown)

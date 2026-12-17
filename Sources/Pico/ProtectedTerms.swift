@@ -147,6 +147,8 @@ enum ProtectedTermShield {
     ) async throws -> String {
         let hits = ProtectedTermMatcher.hits(in: text, terms: terms)
         guard !hits.isEmpty else { return try await translate(text) }
+        // Literal placeholders in the original must survive a round trip.
+        if text.contains("⟦") { return try await stitch(text, hits: hits, translate: translate) }
         let masked = mask(text, hits: hits)
         let translated = try await translate(masked.masked)
         if let restored = restore(translated, originals: masked.originals) {
@@ -175,7 +177,12 @@ enum ProtectedTermShield {
         _ gap: String,
         translate: @Sendable (String) async throws -> String
     ) async throws -> String {
-        guard gap.contains(where: { !$0.isWhitespace }) else { return gap }
-        return try await translate(gap)
+        guard let start = gap.firstIndex(where: { !$0.isWhitespace }),
+            let last = gap.lastIndex(where: { !$0.isWhitespace }) else { return gap }
+        try Task.checkCancellation()
+        // The API trims its output. Keep separators outside the translation.
+        let end = gap.index(after: last)
+        let translated = try await translate(String(gap[start..<end]))
+        return String(gap[..<start]) + translated + String(gap[end...])
     }
 }

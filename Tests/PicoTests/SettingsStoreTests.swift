@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 
 @testable import Pico
@@ -10,8 +12,93 @@ final class SettingsStoreTests: XCTestCase {
         "speechVolume", "autoSpeakPolicy", "excludedBundleIDs", "replaceOriginal", "copyTranslation",
         "replaceShortcutKeyCode", "replaceShortcutModifiers", "copyShortcutKeyCode", "copyShortcutModifiers",
         "translationTiming", "translateShortcutKeyCode", "translateShortcutModifiers",
+        "pauseShortcutKeyCode", "pauseShortcutModifiers", "clipboardShortcutKeyCode", "clipboardShortcutModifiers",
         "sourceLanguage", "targetLanguage", "translationBackend", "llmModels", "llmFallbackTimeout", "historyRetention",
+        "autoUpdateEnabled", "autoInstallUpdates", "historyPreviewLines", "recordHistory",
     ]
+
+    func testHistoryGroupsPreserveRepeatedEntriesAcrossLocalMidnight() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 9 * 3600))
+        let midnight = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 16)))
+        func entry(_ id: Int64, _ offset: TimeInterval) -> TranslationHistoryEntry {
+            TranslationHistoryEntry(
+                id: id, createdAt: midnight.addingTimeInterval(offset), sourceLanguage: .chinese,
+                targetLanguage: .english, sourceText: "明天见。", translatedText: "See you tomorrow.")
+        }
+        let entries = [entry(4, 60), entry(3, 60), entry(2, 0), entry(1, -1)]
+        let groups = HistoryDayGroup.grouped(entries, calendar: calendar)
+        XCTAssertEqual(groups.map(\.day), [midnight, calendar.startOfDay(for: entries[3].createdAt)])
+        XCTAssertEqual(groups.map { $0.entries.map(\.id) }, [[4, 3, 2], [1]])
+        XCTAssertEqual(groups.flatMap(\.entries), entries)
+        XCTAssertEqual(groups.map { $0.displayRows.count }, [1, 1])
+        XCTAssertEqual(groups[0].displayRows[0].times, entries.prefix(3).map(\.createdAt))
+        XCTAssertTrue(HistoryDayGroup.grouped([]).isEmpty)
+    }
+
+    func testHistoryOnlyFoldsNeighborsWithIdenticalTextAndDirection() {
+        let day = Date.now
+        func entry(_ id: Int64, target: Language = .english, translation: String = "Good") -> TranslationHistoryEntry {
+            TranslationHistoryEntry(
+                id: id, createdAt: day, sourceLanguage: .chinese,
+                targetLanguage: target, sourceText: "好", translatedText: translation)
+        }
+        let entries = [entry(6), entry(5), entry(4, target: .french), entry(3), entry(2, translation: "OK"), entry(1)]
+        let group = HistoryDayGroup(day: day, entries: entries)
+        XCTAssertEqual(group.displayRows.map(\.id), [6, 4, 3, 2, 1])
+        XCTAssertEqual(group.displayRows.map { $0.times.count }, [2, 1, 1, 1, 1])
+        XCTAssertEqual(group.entries, entries)
+    }
+
+    func testRecordingSwitchPreservesRetentionAndPersists() {
+        let defaults = UserDefaults.standard
+        let saved = snapshot(defaults)
+        defer { restore(defaults, saved) }
+        defaults.removeObject(forKey: "recordHistory")
+        let store = SettingsStore()
+        XCTAssertTrue(store.recordHistory)
+        let retention = store.historyRetention
+        store.onHistoryRetentionChanged = { XCTFail("Recording is independent of retention") }
+        store.recordHistory = false
+        XCTAssertFalse(SettingsStore().recordHistory)
+        XCTAssertEqual(SettingsStore().historyRetention, retention)
+    }
+
+    func testHistoryPreviewRespectsTheThreeLineLimitWithoutChangingRetention() {
+        let defaults = UserDefaults.standard
+        let saved = snapshot(defaults)
+        defer { restore(defaults, saved) }
+        defaults.removeObject(forKey: "historyPreviewLines")
+        defaults.set(HistoryRetention.thirtyDays.rawValue, forKey: "historyRetention")
+        let store = SettingsStore()
+        store.onHistoryRetentionChanged = { XCTFail("Preview settings must not prune history") }
+        XCTAssertEqual(store.historyPreviewLines, .two)
+        XCTAssertEqual(HistoryPreviewLines.allCases.map(\.rawValue), [1, 2, 3])
+        for choice in HistoryPreviewLines.allCases {
+            store.historyPreviewLines = choice
+            XCTAssertEqual(SettingsStore().historyPreviewLines, choice)
+        }
+        XCTAssertEqual(SettingsStore().historyRetention, .thirtyDays)
+        defaults.set(4, forKey: "historyPreviewLines")
+        XCTAssertEqual(SettingsStore().historyPreviewLines, .two)
+        XCTAssertEqual(L10n.historyLineCount(.one, .english), "1 Line")
+        XCTAssertEqual(L10n.historyLineCount(.three, .chinese), "3 行")
+    }
+
+    func testHistoryToolbarAndTimeColumnInBothLanguages() {
+        XCTAssertEqual(L10n.historyMore(.chinese), "更多历史记录操作")
+        XCTAssertEqual(L10n.historyMore(.english), "More History Actions")
+        XCTAssertEqual(L10n.historyTime(.chinese), "时间")
+        XCTAssertEqual(L10n.historyTime(.english), "Time")
+        XCTAssertTrue(L10n.historyCopyHint(.chinese).contains("右键"))
+        XCTAssertTrue(L10n.historyCopyHint(.english).contains("Right-click"))
+    }
+
+    func testSpeedMenuReflectsStoredChoiceInBothLanguages() {
+        XCTAssertEqual(TranslationSpeed.allCases.map { L10n.speedName($0.rawValue, .chinese) }, ["快速", "均衡", "舒缓"])
+        XCTAssertEqual(TranslationSpeed.allCases.map { L10n.speedName($0.rawValue, .english) }, ["Fast", "Balanced", "Relaxed"])
+        XCTAssertEqual(L10n.speedName(0, .chinese), L10n.speedBalanced(.chinese))
+    }
 
     func testDisplayNamesAndRenamedBehaviorRawValue() {
         XCTAssertEqual(OverlayBehavior.stack.rawValue, "Stack Below")
@@ -70,6 +157,148 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(L10n.checkForUpdatesFailed(.english), "Couldn’t check for updates")
         XCTAssertEqual(L10n.version(.chinese, marketing: "0.1.0"), "版本 0.1.0")
         XCTAssertEqual(L10n.version(.english, marketing: "0.1.0"), "Version 0.1.0")
+    }
+
+    func testMenuLabelsKeepShortValuesCompactAndFitLongSelections() {
+        _ = NSApplication.shared
+        func size(_ title: String, swatch: Color? = nil) -> CGSize {
+            NSHostingView(rootView: SettingsMenuLabel(title: title, swatch: swatch).fixedSize()).fittingSize
+        }
+        let short = size("中")
+        XCTAssertEqual(short.width, 54, accuracy: 1)
+        XCTAssertEqual(short.height, 26, accuracy: 0.5)
+        XCTAssertEqual(size("绿色", swatch: .green).width, size("绿色").width + 15, accuracy: 1)
+        for title in [
+            "中文", "快速", "不朗读", "自动监听", "替换上一条",
+            L10n.backendLocal(.chinese), L10n.backendLanguageModel(.english),
+            L10n.speechTimingSummary([.completeSentence, .shortcut], .english),
+            Language.japanese.englishName, Language.spanish.chineseName
+        ] {
+            let natural = NSHostingView(rootView: Text(verbatim: title).font(.system(size: 12.5)).fixedSize()).fittingSize
+            let actual = size(title)
+            XCTAssertEqual(actual.width, max(54, natural.width + 31), accuracy: 1, title)
+            XCTAssertEqual(actual.height, 26, accuracy: 0.5, title)
+        }
+    }
+
+    func testLanguageMenusUseEqualWidthsForTheSelectedPair() {
+        _ = NSApplication.shared
+        func width(_ title: String, _ other: String) -> CGFloat {
+            let label = SettingsMenuLabel(title: title, matchingTitle: other)
+            return NSHostingView(rootView: label.fixedSize()).fittingSize.width
+        }
+        XCTAssertLessThan(width("中文", "英语"), 60)
+        XCTAssertEqual(width("中文", "西班牙语"), width("西班牙语", "中文"))
+        XCTAssertEqual(width("Japanese", "French"), width("French", "Japanese"))
+    }
+
+    func testAboutFitsTheSmallSettingsWindowInBothLanguages() {
+        _ = NSApplication.shared
+        let defaults = UserDefaults.standard
+        let saved = snapshot(defaults)
+        defer { restore(defaults, saved) }
+        let settings = SettingsStore()
+        let updater = AutoUpdateController(settings: settings)
+        updater.phase = .upToDate
+        for language in UILanguage.allCases {
+            settings.uiLanguage = language
+            let view = AboutView(settings: settings, autoUpdater: updater, generateReport: {})
+                .frame(width: 820 - 201 - 48)
+                .fixedSize(horizontal: false, vertical: true)
+            let height = NSHostingView(rootView: view).fittingSize.height
+            // Leave room for the page heading and scroll view insets.
+            XCTAssertLessThanOrEqual(height, 560 - 58 - 28)
+        }
+    }
+
+    func testUpdateOptionsPersistIndependentlyAndMatchTheUpdater() {
+        let defaults = UserDefaults.standard
+        let saved = snapshot(defaults)
+        defer { restore(defaults, saved) }
+        let settings = SettingsStore()
+        let updater = AutoUpdateController(settings: settings)
+        settings.autoUpdateEnabled = false
+        settings.autoInstallUpdates = true
+        XCTAssertTrue(updater.autoInstallUpdatesPreference)
+        XCTAssertFalse(SettingsStore().autoUpdateEnabled)
+        updater.autoInstallUpdatesPreference = false
+        settings.autoUpdateEnabled = true
+        let reloaded = SettingsStore()
+        XCTAssertTrue(reloaded.autoUpdateEnabled)
+        XCTAssertFalse(reloaded.autoInstallUpdates)
+    }
+
+    func testUpdateActionsAndStatusFollowTheSamePhase() {
+        let updater = AutoUpdateController(settings: SettingsStore())
+        XCTAssertNil(updater.statusText(for: .chinese))
+        for phase in [AutoUpdateController.Phase.checking, .downloading(progress: 0), .installing] {
+            updater.phase = phase
+            XCTAssertTrue(updater.isBusy)
+            XCTAssertNotNil(updater.statusText(for: .english))
+        }
+        updater.phase = .downloading(progress: 0.5)
+        XCTAssertEqual(updater.statusText(for: .chinese), "正在下载更新 50%")
+        updater.phase = .failed("Offline")
+        XCTAssertEqual(updater.statusText(for: .english), "Update failed: Offline")
+        XCTAssertFalse(updater.isBusy)
+        updater.phase = .available(version: "1.2.3")
+        XCTAssertEqual(updater.statusText(for: .chinese), "发现新版本 1.2.3")
+        updater.phase = .upToDate
+        XCTAssertFalse(updater.isBusy)
+        XCTAssertEqual(updater.statusText(for: .english), "Up to date")
+    }
+
+    func testSidebarMaterialUsesWindowBackdropAndSystemActivation() throws {
+        _ = NSApplication.shared
+        let host = NSHostingView(rootView: SettingsSidebarMaterial())
+        host.frame = NSRect(x: 0, y: 0, width: 200, height: 600)
+        host.layoutSubtreeIfNeeded()
+        func sidebar(in view: NSView) -> NSVisualEffectView? {
+            if let effect = view as? NSVisualEffectView, effect.material == .sidebar { return effect }
+            for child in view.subviews {
+                if let effect = sidebar(in: child) { return effect }
+            }
+            return nil
+        }
+        let effect = try XCTUnwrap(sidebar(in: host))
+        XCTAssertEqual(effect.blendingMode, .behindWindow)
+        XCTAssertEqual(effect.state, .followsWindowActiveState)
+        XCTAssertEqual(effect.alphaValue, 1, "Only the native material should blend with the desktop")
+    }
+
+    func testSidebarHasDistinctSymbolsAndKeepFollowsChosenTheme() {
+        let pages = SettingsView.Page.allCases
+        XCTAssertEqual(Set(pages.map(\.systemImage)).count, pages.count)
+        for page in pages {
+            XCTAssertNotNil(NSImage(systemSymbolName: page.systemImage, accessibilityDescription: nil))
+            let green = page.chipColors(theme: .green)
+            let purple = page.chipColors(theme: .purple)
+            XCTAssertEqual(green != purple, page == .kept)
+        }
+    }
+
+    func testNavigationKeepsCollectionSeparateAndAllPagesAccessible() {
+        let pages = SettingsView.Page.main
+        XCTAssertEqual(pages, [.translation, .overlay, .kept, .history, .general])
+        XCTAssertEqual(Set(pages + [.about]), Set(SettingsView.Page.allCases))
+        XCTAssertEqual(pages.map { $0.title(.chinese) }, ["翻译", "悬浮窗", "Keep", "历史记录", "通用与隐私"])
+        XCTAssertEqual(pages.last?.title(.english), "General & Privacy")
+    }
+
+    func testCollapsedKeepPreservesParagraphsWithoutBlankPreviewLines() {
+        XCTAssertEqual(KeptText.preview("a\n\nb\n \n\nc"), "a\nb\nc")
+        XCTAssertEqual(KeptText.preview("one line"), "one line")
+        XCTAssertEqual(KeptText.preview("甲\n乙  丙"), "甲\n乙  丙")
+        XCTAssertEqual(L10n.keptCount(1, .english), "1 entry")
+        XCTAssertEqual(L10n.keptCount(2, .english), "2 entries")
+        XCTAssertEqual(L10n.keptCount(2, .chinese), "2 条")
+    }
+
+    func testClipboardHintsOnlyDescribeSelectedMode() {
+        XCTAssertTrue(L10n.clipboardHint(.hotkey, .chinese).contains("快捷键"))
+        XCTAssertFalse(L10n.clipboardHint(.autoWatch, .chinese).contains("快捷键"))
+        XCTAssertTrue(L10n.clipboardHint(.hotkey, .english).contains("shortcut"))
+        XCTAssertFalse(L10n.clipboardHint(.autoWatch, .english).contains("shortcut"))
     }
 
     func testMigratesLegacyHideAfterAndBehavior() {
@@ -289,6 +518,22 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(reloaded.hideAfter, 12)
         XCTAssertTrue(reloaded.speechEnabled)
         XCTAssertEqual(reloaded.speechTriggers, [.completeSentence, .shortcut])
+    }
+
+    func testDisabledActionsStillReserveTheirShortcuts() {
+        let defaults = UserDefaults.standard
+        let saved = snapshot(defaults)
+        defer { restore(defaults, saved) }
+        for key in keys { defaults.removeObject(forKey: key) }
+        let store = SettingsStore()
+        XCTAssertFalse(store.copyTranslation)
+        XCTAssertTrue(store.shortcutIsAssigned(.optionShiftRightBracket))
+        XCTAssertTrue(store.shortcutIsAssigned(.optionShiftV))
+        XCTAssertTrue(store.shortcutIsAssigned(.controlShiftP))
+        XCTAssertFalse(store.shortcutIsAssigned(.controlShiftReturn))
+        store.pauseShortcut = .controlShiftReturn
+        XCTAssertFalse(store.shortcutIsAssigned(.controlShiftP))
+        XCTAssertTrue(store.shortcutIsAssigned(.controlShiftReturn))
     }
 
     func testMissingTimingDefaultsWithoutChangingReplaceCopy() {

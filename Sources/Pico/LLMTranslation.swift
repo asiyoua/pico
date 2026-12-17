@@ -129,6 +129,13 @@ public struct LLMModelConfiguration: Codable, Equatable, Identifiable, Sendable 
     /// equal to zero use the router's default timeout.
     public var timeoutSeconds: Double
 
+    mutating func selectProvider(_ next: LLMProvider) {
+        if baseURL.isEmpty || baseURL == provider.defaultBaseURL {
+            baseURL = next.defaultBaseURL
+        }
+        provider = next
+    }
+
     /// Naming aliases keep the model convenient to bind from SwiftUI forms.
     public var thinkingMode: LLMThinkingMode {
         get { thinking }

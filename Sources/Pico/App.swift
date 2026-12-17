@@ -4,25 +4,47 @@ import OSLog
 import SwiftUI
 @preconcurrency import Translation
 
+/// Load the artwork itself. The host of a preview or test can be a directory.
+@MainActor enum PicoLogo {
+    static let image: NSImage = {
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let image = NSImage(contentsOf: url), image.isValid { return image }
+        #if SWIFT_PACKAGE && DEBUG
+        // SwiftPM's unbundled debug executable and XCTest do not contain app resources.
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        if let image = NSImage(contentsOf: root.appendingPathComponent("Resources/AppIcon.icns")),
+           image.isValid { return image }
+        #endif
+        return NSImage(named: "AppIcon") ?? NSImage(systemSymbolName: "p.circle.fill", accessibilityDescription: "Pico")
+            ?? NSImage(size: NSSize(width: 80, height: 80))
+    }()
+}
+
 @main struct PicoApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     var body: some Scene {
         MenuBarExtra("Pico", image: "MenuBarIcon") {
             MenuBarMenu(state: appDelegate.state)
         }.menuBarExtraStyle(.menu)
-        Settings { SettingsView(state: appDelegate.state) }
+        Settings {
+            SettingsView(state: appDelegate.state)
+                .containerBackground(.clear, for: .window)
+        }
         Window("Welcome to Pico", id: "welcome") { WelcomeView(state: appDelegate.state) }.defaultSize(
-            width: 520, height: 360)
+            width: 520, height: 335)
     }
 }
 
 struct MenuBarMenu: View {
     @ObservedObject var state: AppState
     @ObservedObject private var settings: SettingsStore
+    @ObservedObject private var autoUpdater: AutoUpdateController
 
     init(state: AppState) {
         self.state = state
         self._settings = ObservedObject(wrappedValue: state.settings)
+        self._autoUpdater = ObservedObject(wrappedValue: state.autoUpdater)
     }
 
     var body: some View {
@@ -30,8 +52,24 @@ struct MenuBarMenu: View {
         Button("\(state.enabled ? L10n.pause(lang) : L10n.resume(lang)) \(settings.pauseShortcut.displayString)") {
             state.toggle()
         }
-        Divider()
         Button(L10n.menuSettings(lang)) { state.presentSettings() }
+        Divider()
+        Button(L10n.menuAbout(lang)) { state.presentSettings(page: .about) }
+        Menu(L10n.autoUpdateGroupTitle(lang)) {
+            Button(L10n.checkForUpdates(lang) + "…") {
+                state.presentSettings(page: .about)
+                autoUpdater.checkManually()
+            }
+            .disabled(autoUpdater.isBusy)
+            Divider()
+            Toggle(L10n.autoUpdateToggle(lang), isOn: $settings.autoUpdateEnabled)
+                .disabled(autoUpdater.isBusy)
+            Toggle(L10n.autoInstallToggle(lang), isOn: $settings.autoInstallUpdates)
+                .disabled(autoUpdater.isBusy)
+        }
+        Button(L10n.menuDiagnostics(lang)) { state.generateDiagnosticsReport() }
+            .help(L10n.diagnosticsHint(lang))
+        Divider()
         Button(L10n.quit(lang)) { NSApp.terminate(nil) }
     }
 }
@@ -45,12 +83,18 @@ struct MenuBarMenu: View {
     func applicationDidFinishLaunching(_ notification: Notification) {
         installEditingMenu()
         state.startTranslationHost()
+        state.presentUpgradeIfNeeded()
     }
 
     /// Pico 以 LSUIElement 运行（只在菜单栏露面，不占 Dock）。这类应用没有
     /// 系统给的主菜单，而 AppKit 的 ⌘C/⌘V/⌘X/⌘A/⌘Z 全靠主菜单里的快捷键
     /// 派发——缺了它，设置窗里的 API Key、接口地址、系统提示词就只能手敲。
     /// 这份菜单不会显示在任何地方，只为把这些快捷键接回文本框。
+    @objc private func findInSettings() {
+        guard state.settingsPage == .history || state.settingsPage == .kept else { return }
+        state.findRequest += 1
+    }
+
     private func installEditingMenu() {
         let editMenu = NSMenu(title: "Edit")
         let items: [(String, Selector, String, NSEvent.ModifierFlags)] = [
@@ -75,6 +119,9 @@ struct MenuBarMenu: View {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
             editMenu.addItem(item)
         }
+        let find = NSMenuItem(title: "Find", action: #selector(findInSettings), keyEquivalent: "f")
+        find.target = self
+        editMenu.addItem(find)
         let editItem = NSMenuItem()
         editItem.submenu = editMenu
         let mainMenu = NSMenu()
@@ -85,6 +132,8 @@ struct MenuBarMenu: View {
 
 @MainActor final class AppState: ObservableObject {
     private let logger = Logger(subsystem: "app.pico", category: "runtime")
+    @Published var findRequest = 0
+    @Published var settingsPage: SettingsView.Page = .translation
     @Published var enabled: Bool
     private var menuBarWatchdog: Timer?
     private var menuBarHealAttempts = 0
@@ -100,12 +149,14 @@ struct MenuBarMenu: View {
     let coordinator: TranslationCoordinator
     let translationHolder: TranslationSessionHolder
     let history: TranslationHistoryController
+    let kept: KeptSentenceController
     let overlay = OverlayCoordinator()
     let speech: SpeechPerforming
     let pasteboardWatcher = PasteboardWatcher()
     let autoUpdater: AutoUpdateController
     private let speechPolicy = SpeechPolicyEvaluator()
     private let hotKey = GlobalHotKey.shared
+    private var revisionTracker = HistoryRevisionTracker()
     private var currentSession: InputSessionID?
     private var pendingAction: PendingTranslationAction?
     private var welcomeWindow: NSWindow?
@@ -128,7 +179,8 @@ struct MenuBarMenu: View {
             backend: store.translationBackend,
             models: store.llmModels,
             timeoutSeconds: store.llmFallbackTimeout)
-        let historyController = TranslationHistoryController()
+        let keptController = KeptSentenceController()
+        let historyController = TranslationHistoryController(kept: keptController)
         settings = store
         autoUpdater = AutoUpdateController(settings: store)
         enabled = enabledValue
@@ -140,6 +192,7 @@ struct MenuBarMenu: View {
         coordinator = TranslationCoordinator(
             engine: service, sourceLanguage: store.sourceLanguage, targetLanguage: store.targetLanguage)
         history = historyController
+        kept = keptController
         speech = SpeechService()
         NSLog("Pico startup trusted=%@ enabled=%@", String(trustedValue), String(enabledValue))
         DiagnosticLog.write("startup trusted=\(trustedValue) enabled=\(enabledValue)")
@@ -169,8 +222,13 @@ struct MenuBarMenu: View {
         settings.onAutoUpdateChanged = { [weak self] in self?.autoUpdater.startMonitoring() }
         overlay.interfaceLanguage = settings.uiLanguage
         overlay.onCopyToPasteboard = { [weak self] _ in self?.pasteboardWatcher.resyncBaseline() }
-        overlay.onKeepSentence = { [weak self] source, translation in
-            self?.history.markKept(sourceText: source, translatedText: translation)
+        kept.onEntriesChanged = { [weak self] entries in self?.overlay.updateKeptSentences(entries) }
+        overlay.onKeepSentence = { [weak self] source, translation, sourceLanguage, targetLanguage in
+            self?.kept.keep(
+                sourceText: source,
+                translatedText: translation,
+                sourceLanguage: sourceLanguage,
+                targetLanguage: targetLanguage)
         }
         pasteboardWatcher.onCopy = { [weak self] text in self?.translateCopiedText(text, autoTriggered: true) }
         settings.onHistoryRetentionChanged = { [weak self] in
@@ -198,7 +256,7 @@ struct MenuBarMenu: View {
             logger.info("accessibility monitor skipped")
         }
         // 常驻授权观察器：状态跃迁时回调。restored=更新状态、收起提醒窗、
-        // 拉起监控；lost=只更新状态（会话中不弹窗，下次启动或打开主开关
+        // 按开关恢复监控；lost=停下监控（会话中不弹窗，下次启动或打开主开关
         // 才提醒）。会话中授权再死（系统设置里被手动关掉、策略重置）也能
         // 在重勾后自动恢复——老版轮询恢复后即退出，存在这个缺口。
         permissionWatchdog.onRestored = { [weak self] in
@@ -206,6 +264,7 @@ struct MenuBarMenu: View {
             permissionGranted = true
             reauthWindow?.orderOut(nil)
             reauthWindow = nil
+            guard enabled else { return }
             monitor.start()
             DiagnosticLog.write("accessibility permission restored, starting monitor")
             logger.info("accessibility permission restored, starting monitor")
@@ -213,6 +272,7 @@ struct MenuBarMenu: View {
         permissionWatchdog.onLost = { [weak self] in
             guard let self else { return }
             permissionGranted = false
+            monitor.stop()
             DiagnosticLog.write("accessibility permission lost")
             logger.info("accessibility permission lost")
         }
@@ -338,7 +398,7 @@ struct MenuBarMenu: View {
     func requestPermission() {
         permission.request()
         permissionGranted = AXIsProcessTrusted()
-        if permissionGranted { monitor.start() }
+        if permissionGranted && enabled { monitor.start() }
     }
     func showOverlayTest() { overlay.show("This is a position preview.", on: NSScreen.main) }
 
@@ -376,6 +436,11 @@ struct MenuBarMenu: View {
             debugLogTail: DiagnosticLog.debugFileTail())
         guard let url = DiagnosticsReport.write(content) else {
             DiagnosticLog.write("diagnostics report write failed")
+            let alert = NSAlert()
+            alert.messageText = L10n.diagnosticsSaveFailed(settings.uiLanguage)
+            alert.informativeText = L10n.diagnosticsSaveHint(settings.uiLanguage)
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
             return
         }
         DiagnosticLog.write("diagnostics report written \(url.lastPathComponent)")
@@ -387,7 +452,8 @@ struct MenuBarMenu: View {
         welcomeWindow?.close()
         welcomeWindow = nil
     }
-    func presentSettings() {
+    func presentSettings(page: SettingsView.Page? = nil) {
+        if let page { settingsPage = page }
         if let settingsWindow {
             updateSettingsWindowTitle()
             settingsWindow.orderFrontRegardless()
@@ -398,12 +464,19 @@ struct MenuBarMenu: View {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 840, height: 700),
             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        // Extend the sidebar beneath the window controls without losing content height.
+        let frameSize = window.frame.size
+        window.styleMask.insert(.fullSizeContentView)
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.title = L10n.settingsWindowTitle(settings.uiLanguage)
         let hosting = NSHostingView(rootView: SettingsView(state: self))
         hosting.sizingOptions = .minSize
         window.contentView = hosting
         window.contentMinSize = NSSize(width: 760, height: 520)
-        window.setContentSize(NSSize(width: 840, height: 700))
+        window.setContentSize(frameSize)
         centerOnMainScreen(window)
         window.isReleasedWhenClosed = false
         window.orderFrontRegardless()
@@ -427,13 +500,45 @@ struct MenuBarMenu: View {
         overlay.interfaceLanguage = settings.uiLanguage
         overlay.refreshAppearance()
     }
+    private var upgradePanel: NSPanel?
+
+    func presentUpgradeIfNeeded() {
+        let version = autoUpdater.currentVersion
+        let canPresent = !InstallHealer.needsHealing() && NSScreen.main != nil && (!enabled || AXIsProcessTrusted())
+        guard UpgradeCelebration.recordLaunch(
+            version: version, onboarded: !showWelcome, canPresent: canPresent
+        ) else { return }
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 392, height: 212),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .floating
+        panel.contentView = NSHostingView(rootView: UpgradeCelebrationView(
+            version: version, language: settings.uiLanguage, dismiss: { [weak self] in self?.dismissUpgrade() }))
+        centerOnMainScreen(panel)
+        upgradePanel = panel
+        panel.orderFrontRegardless()
+        Task { @MainActor [weak self, weak panel] in
+            try? await Task.sleep(for: .seconds(7))
+            if self?.upgradePanel === panel { self?.dismissUpgrade() }
+        }
+    }
+
+    private func dismissUpgrade() {
+        upgradePanel?.close()
+        upgradePanel = nil
+    }
+
     private func presentWelcome() {
         DiagnosticLog.write("presentWelcome called")
         guard welcomeWindow == nil else { return }
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 360), styleMask: [.titled, .closable],
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 335), styleMask: [.titled, .closable],
             backing: .buffered, defer: false)
-        window.title = "Welcome to Pico"
+        window.title = L10n.welcome(settings.uiLanguage)
         window.contentView = NSHostingView(rootView: WelcomeView(state: self))
         centerOnMainScreen(window)
         window.isReleasedWhenClosed = false
@@ -531,7 +636,7 @@ struct MenuBarMenu: View {
         session: InputSessionID,
         screen: NSScreen?,
         avoid: NSRect?,
-        speak: Bool = true
+        clipboard: ClipboardExcerpt? = nil
     ) {
         guard currentSession == session, enabled else {
             DiagnosticLog.write("translation discarded stale session")
@@ -545,16 +650,21 @@ struct MenuBarMenu: View {
             pendingAction = PendingTranslationAction(
                 text: result, sourceText: sourceText, sourceWithTerminator: nil, session: session, sentenceKey: sentenceKey)
         }
-        history.record(
-            sourceText: sourceText,
-            translatedText: result,
-            sourceLanguage: sourceLanguage,
-            targetLanguage: targetLanguage,
-            retention: settings.historyRetention)
+        if settings.recordHistory {
+            let typing = clipboard == nil && settings.translationTiming != .shortcut
+            let revision = revisionTracker.group(key: typing ? sentenceKey : nil, text: sourceText)
+            history.record(
+                sourceText: sourceText, translatedText: result, sourceLanguage: sourceLanguage,
+                targetLanguage: targetLanguage, revisionID: revision, retention: settings.historyRetention)
+        } else {
+            revisionTracker = HistoryRevisionTracker()
+        }
         DiagnosticLog.write("translation result accepted length=\(result.count)")
         logger.info("translation result accepted length=\(result.count, privacy: .public)")
-        overlay.show(result, key: sentenceKey, on: screen, avoid: avoid, source: sourceText)
-        if speak { speakIfAllowed(result) }
+        overlay.show(
+            result, key: sentenceKey, on: screen, avoid: avoid, source: sourceText,
+            sourceLanguage: sourceLanguage, targetLanguage: targetLanguage, truncated: clipboard?.truncated == true)
+        if clipboard == nil { speakIfAllowed(result) }
         if pendingAction?.applyReplaceWhenReady == true { applyPendingReplace() }
         if pendingAction?.applyCopyWhenReady == true { applyPendingCopy() }
     }
@@ -728,7 +838,8 @@ struct MenuBarMenu: View {
         guard var text = (rawText ?? NSPasteboard.general.string(forType: .string))?
             .trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty
         else { return }
-        if text.count > 2000 { text = String(text.prefix(2000)) }
+        let clip = ClipboardExcerpt(text)
+        text = clip.text
         if autoTriggered {
             // 黑名单应用保持完全静音：前台是排除应用时不触发剪贴板翻译
             if let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
@@ -769,7 +880,7 @@ struct MenuBarMenu: View {
                     session: session,
                     screen: NSScreen.main,
                     avoid: nil,
-                    speak: false)
+                    clipboard: clip)
             }
         }
     }
@@ -804,7 +915,6 @@ struct MenuBarMenu: View {
             let source = pending.sourceWithTerminator
         else { return }
         if monitor.replace(sourceWithTerminator: source, translation: translation) {
-            history.markKept(sourceText: pending.sourceText, translatedText: translation)
             pending.sourceWithTerminator = nil
             pending.applyReplaceWhenReady = false
             pendingAction = pending
@@ -819,6 +929,7 @@ struct MenuBarMenu: View {
     }
 
     private func clearPendingAction() {
+        revisionTracker = HistoryRevisionTracker()
         pendingAction = nil
         translation = ""
     }
@@ -827,6 +938,17 @@ struct MenuBarMenu: View {
         // 授权观察器的 Task 持弱引用，应用退出时随 self 释放自行结束
         let watcher = pasteboardWatcher
         Task { @MainActor in watcher.stop() }
+    }
+}
+
+struct ClipboardExcerpt {
+    static let limit = 2000
+    let text: String
+    let truncated: Bool
+    init(_ input: String) {
+        let prefix = input.prefix(Self.limit)
+        text = String(prefix)
+        truncated = prefix.endIndex != input.endIndex
     }
 }
 
@@ -841,56 +963,119 @@ private struct PendingTranslationAction {
 }
 
 struct AboutView: View {
-    var language: UILanguage = .chinese
+    @ObservedObject var settings: SettingsStore
     @ObservedObject var autoUpdater: AutoUpdateController
+    let generateReport: () -> Void
     @State private var showingSupportSheet = false
 
+    private var language: UILanguage { settings.uiLanguage }
+
     var body: some View {
-        VStack(spacing: 14) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)).resizable().frame(
-                width: 96, height: 96)
-            Text(L10n.productName(language)).font(.largeTitle.bold())
-            Text(L10n.version(language)).foregroundStyle(.secondary)
-            Text(L10n.aboutBody(language)).multilineTextAlignment(.center).foregroundStyle(.secondary)
-            HStack(spacing: 10) {
-                Button(L10n.checkForUpdates(language)) {
-                    autoUpdater.checkManually()
-                }
-                .disabled(autoUpdater.isBusy)
-                Button(L10n.aboutSupportAuthor(language)) {
-                    showingSupportSheet = true
-                }
-            }
-            if let statusText = autoUpdater.statusText(for: language) {
-                Text(statusText).font(.caption).foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-            Divider()
-            aboutLinkRow(
-                label: L10n.aboutProjectRepo(language),
-                title: "github.com/asiyoua/pico",
-                urlString: "https://github.com/asiyoua/pico")
-            aboutLinkRow(
-                label: L10n.aboutContactAuthor(language),
-                title: "xinzhu400@gmail.com",
-                urlString: "mailto:xinzhu400@gmail.com")
+        VStack(alignment: .leading, spacing: 20) {
+            overview
+            updateGroup
+            projectGroup
         }
-        .padding(28)
-        .frame(maxWidth: 420)
         .sheet(isPresented: $showingSupportSheet) {
             SupportAuthorSheet(language: language)
         }
     }
 
-    private func aboutLinkRow(label: String, title: String, urlString: String) -> some View {
-        HStack(spacing: 10) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Spacer()
-            if let url = URL(string: urlString) {
-                Link(title, destination: url).font(.caption)
+    private var overview: some View {
+        HStack(spacing: 14) {
+            Image(nsImage: PicoLogo.image)
+                .resizable()
+                .frame(width: 96, height: 96)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.productName(language))
+                    .font(.largeTitle.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Text(L10n.aboutBody(language))
+                    .foregroundStyle(.secondary)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            Spacer(minLength: 0)
+            Button {
+                showingSupportSheet = true
+            } label: {
+                Label(L10n.aboutSupportAuthor(language), systemImage: "heart")
+            }
+            .fixedSize()
+        }
+        .padding(.trailing, 16)
+        .padding(.vertical, 8)
+    }
+
+    private var updateGroup: some View {
+        SettingsGroup(title: L10n.autoUpdateGroupTitle(language)) {
+            SettingsRow(label: L10n.version(language)) {
+                if let status = autoUpdater.statusText(for: language) {
+                    HStack(spacing: 5) {
+                        if autoUpdater.phase == .upToDate {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                                .accessibilityHidden(true)
+                        }
+                        Text(status)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Button(L10n.checkForUpdates(language)) {
+                    autoUpdater.checkManually()
+                }
+                .disabled(autoUpdater.isBusy)
+                .fixedSize()
+            }
+            SettingsRow(label: L10n.autoUpdateToggle(language)) {
+                Toggle(L10n.autoUpdateToggle(language), isOn: $settings.autoUpdateEnabled)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .disabled(autoUpdater.isBusy)
+            }
+            SettingsRow(label: L10n.autoInstallToggle(language), divider: false) {
+                Toggle(L10n.autoInstallToggle(language), isOn: $settings.autoInstallUpdates)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .disabled(autoUpdater.isBusy)
+            }
+        }
+        .toggleStyle(.switch)
+    }
+
+    private var projectGroup: some View {
+        SettingsGroup(title: L10n.aboutProjectTitle(language)) {
+            SettingsRow(label: L10n.aboutProjectRepo(language), subtitle: L10n.aboutLicense(language)) {
+                aboutLink("github.com/asiyoua/pico", destination: "https://github.com/asiyoua/pico")
+            }
+            SettingsRow(label: L10n.aboutContactAuthor(language)) {
+                aboutLink("xinzhu400@gmail.com", destination: "mailto:xinzhu400@gmail.com")
+            }
+            SettingsRow(
+                label: L10n.diagnosticsRowLabel(language), subtitle: L10n.diagnosticsHint(language), divider: false
+            ) {
+                Button(L10n.diagnosticsButton(language), action: generateReport)
+                    .accessibilityLabel(L10n.menuDiagnostics(language))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func aboutLink(_ title: String, destination: String) -> some View {
+        if let url = URL(string: destination) {
+            Link(destination: url) {
+                HStack(spacing: 5) {
+                    Text(verbatim: title)
+                    Image(systemName: "arrow.up.right")
+                        .font(.caption.weight(.semibold))
+                        .accessibilityHidden(true)
+                }
+            }
+            .fixedSize()
         }
     }
 }
@@ -960,34 +1145,52 @@ enum AddExcludedAppView {
 
 struct WelcomeView: View {
     @ObservedObject var state: AppState
-    @State private var step = 0
+    @ObservedObject private var settings: SettingsStore
+
+    init(state: AppState) {
+        self.state = state
+        _settings = ObservedObject(wrappedValue: state.settings)
+    }
+
     var body: some View {
-        VStack(spacing: 18) {
-            Image(systemName: "character.bubble").font(.system(size: 42)).foregroundStyle(.blue)
-            Text(
-                step == 0
-                    ? "Write in Chinese.\nSee it in English." : step == 1 ? "Accessibility Permission" : "Try it now"
-            ).font(.title).multilineTextAlignment(.center)
-            Text(
-                step == 0
-                        ? "Pico translates what you're typing without interrupting your workflow."
-                        : step == 1
-                            ? "Permission lets Pico read only the editable text field. Password fields are always skipped."
-                            : "Type something in Chinese in any supported text field."
-            ).multilineTextAlignment(.center).foregroundStyle(.secondary)
-            if step == 1 && !state.permissionGranted {
-                Button("Allow Permission") { state.requestPermission() }.buttonStyle(.borderedProminent)
+        let lang = settings.uiLanguage
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                Image(nsImage: PicoLogo.image)
+                    .resizable().frame(width: 58, height: 58)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L10n.welcome(lang)).font(.title.bold())
+                    Text(L10n.welcomeIntro(lang)).foregroundStyle(.secondary)
+                }
             }
-            if step == 1 {
-                LanguageResourceRow(
-                    language: state.settings.uiLanguage,
-                    sourceLanguage: state.settings.sourceLanguage,
-                    targetLanguage: state.settings.targetLanguage)
+            VStack(spacing: 0) {
+                SettingsRow(label: L10n.liveInput(lang), subtitle: L10n.welcomeTyping(lang)) {
+                    if state.permissionGranted {
+                        Text(L10n.permissionGranted(lang)).foregroundStyle(.secondary)
+                    } else {
+                        Button(L10n.openSystemSettings(lang)) { state.requestPermission() }
+                    }
+                }
+                SettingsRow(label: L10n.clipboardGroup(lang), subtitle: L10n.welcomeCopy(settings.clipboardShortcut.displayString, lang), divider: false) {
+                    Toggle(L10n.clipboardGroup(lang), isOn: $settings.clipboardTranslationEnabled)
+                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                }
             }
-            Spacer()
-            Button(step == 2 ? "Done" : "Continue") { if step < 2 { step += 1 } else { state.finishOnboarding() } }
-                .buttonStyle(.borderedProminent)
-        }.padding(36)
+            .padding(.vertical, 6)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+            if settings.translationBackend == .local {
+                LanguageResourceRow(language: lang, sourceLanguage: settings.sourceLanguage,
+                                    targetLanguage: settings.targetLanguage)
+            }
+            Spacer(minLength: 0)
+            HStack {
+                Button(L10n.menuSettings(lang)) { state.presentSettings() }
+                Spacer()
+                Button(L10n.welcomeDone(lang)) { state.finishOnboarding() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(26)
     }
 }
 

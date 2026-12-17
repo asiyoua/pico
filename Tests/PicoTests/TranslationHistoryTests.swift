@@ -3,6 +3,143 @@ import XCTest
 @testable import Pico
 
 final class TranslationHistoryTests: XCTestCase {
+    func testSearchIncludesMatchesBeyondTheVisibleWindowInBothColumns() async throws {
+        let (store, cleanup) = try makeStore()
+        defer { cleanup() }
+        for i in 0...TranslationHistoryStore.displayLimit {
+            try await store.record(
+                sourceText: i == 0 ? "Pico_100%" : "text\(i)", translatedText: i == 0 ? "搜索目标" : "结果",
+                sourceLanguage: .english, targetLanguage: .chinese, now: Date.now.addingTimeInterval(Double(i)))
+        }
+        let slice = try await store.load(retention: .forever)
+        XCTAssertFalse(slice.contains { $0.sourceText == "Pico_100%" })
+        for query in ["pICO_", "%", "目标"] {
+            let results = try await store.load(retention: .forever, limit: nil, query: query)
+            XCTAssertEqual(results.map(\.sourceText), ["Pico_100%"])
+        }
+    }
+
+    func testBatchDeleteUsesOnlySelectedSearchVersionsIncludingInBackup() async throws {
+        let (store, cleanup) = try makeStore()
+        defer { cleanup() }
+        for (index, text) in ["a1", "a2", "a3", "b"].enumerated() {
+            try await store.record(sourceText: text, translatedText: "译", sourceLanguage: .english,
+                                   targetLanguage: .chinese, revisionID: "group",
+                                   now: Date(timeIntervalSince1970: Double(index)))
+        }
+        try await store.backupDaily()
+        let matches = try await store.load(retention: .forever, limit: nil, query: "a")
+        XCTAssertEqual(matches.count, 3)
+        var selection = HistorySelection(entries: matches)
+        try await store.delete(selection.selectedEntries)
+        selection.toggleAll()
+        XCTAssertTrue(selection.allSelected)
+        selection.toggleAll()
+        XCTAssertTrue(selection.ids.isEmpty)
+        selection.toggleAll()
+        selection.set(matches[1].id, selected: false)
+        XCTAssertFalse(selection.allSelected)
+        try await store.delete(selection.selectedEntries)
+        let snapshot = try XCTUnwrap(snapshotNames(in: store).first)
+        let backup = try TranslationHistoryStore(databaseURL: store.backupsDirectoryURL.appendingPathComponent(snapshot))
+        for database in [store, backup] {
+            let remaining = try await database.loadAll(retention: .forever)
+            XCTAssertEqual(remaining.map(\.sourceText), ["b", "a2"])
+        }
+    }
+
+    func testDeleteOneRevisionAlsoUpdatesSnapshotAndPreservesItsNeighbor() async throws {
+        let (store, cleanup) = try makeStore()
+        defer { cleanup() }
+        for value in ["好", "好啊"] {
+            try await store.record(sourceText: value, translatedText: "OK", sourceLanguage: .chinese,
+                                   targetLanguage: .english, revisionID: "a")
+        }
+        let rows = try await store.loadAll(retention: .forever)
+        XCTAssertEqual(rows.map(\.revisionID), ["a", "a"])
+        let grouped = HistoryDayGroup.grouped(rows)
+        XCTAssertEqual(grouped.first?.displayRows.count, 1)
+        XCTAssertEqual(grouped.first?.displayRows.first?.entry.sourceText, "好啊")
+        XCTAssertEqual(grouped.first?.displayRows.first?.earlier.first?.sourceText, "好")
+        try await store.backupDaily()
+        try await store.delete(rows[1])
+        let snapshot = try XCTUnwrap(snapshotNames(in: store).first)
+        let backup = try TranslationHistoryStore(databaseURL: store.backupsDirectoryURL.appendingPathComponent(snapshot))
+        for database in [store, backup] {
+            let remaining = try await database.loadAll(retention: .forever)
+            XCTAssertEqual(remaining.map(\.sourceText), ["好啊"])
+        }
+    }
+
+    func testRevisionsAreLocalToOneContinuousTypingSession() {
+        var tracker = HistoryRevisionTracker()
+        let now = Date.now
+        let first = tracker.group(key: "one", text: "好", now: now)
+        XCTAssertNotNil(first)
+        XCTAssertEqual(tracker.group(key: "one", text: "好啊", now: now), first)
+        XCTAssertNotEqual(tracker.group(key: "two", text: "好啊", now: now), first)
+        XCTAssertNil(tracker.group(key: nil, text: "好啊", now: now))
+        let next = tracker.group(key: "two", text: "好啊", now: now)
+        XCTAssertNotEqual(tracker.group(key: "two", text: "好啊。", now: now.addingTimeInterval(91)), next)
+    }
+
+    func testPinyinCommitPreservesVersionsAndSeparateSentences() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var tracker = HistoryRevisionTracker()
+        let first = tracker.group(key: "a", text: "今天kai'hui", now: start)
+        XCTAssertEqual(first, tracker.group(key: "a", text: "今天开会", now: start.addingTimeInterval(1)))
+        XCTAssertNotEqual(first, tracker.group(key: "b", text: "今天开会", now: start.addingTimeInterval(2)))
+        func entry(_ id: Int64, _ text: String, _ group: String?) -> TranslationHistoryEntry {
+            TranslationHistoryEntry(id: id, createdAt: start.addingTimeInterval(Double(id)), sourceLanguage: .chinese,
+                                    targetLanguage: .english, sourceText: text, translatedText: "test", revisionID: group)
+        }
+        let draft = entry(1, "今天kai'hui", "a")
+        let row = HistoryDayGroup.Row(entry: entry(2, "今天开会", "b"))
+        XCTAssertTrue(row.includes(draft))
+        XCTAssertFalse(row.includes(entry(1, "今天kai'hui", nil)))
+        XCTAssertFalse(row.includes(entry(1, "今天休息", "c")))
+        XCTAssertFalse(row.includes(entry(1, "今天 don't", "d")))
+        XCTAssertFalse(row.includes(entry(-5, "今天kai'hui", "e")))
+    }
+
+    func testHistoryFoldsPinyinRetriesAcrossLegacyRevisionIDs() {
+        // Newest first. The user corrected the last candidate and retyped a partial syllable.
+        let inputs: [(String, Double, String)] = [
+            ("我们今天下午一起去公园散步然后回家吃饭", 10.927, "0"),
+            ("我们今天下午一起去公园散步然后回家chi'f", 10.247, "1"),
+            ("我们今天下午一起去公园散步然后回家吃法", 9.273, "2"),
+            ("我们今天下午一起去公园散步然后回家chi'fa", 8.956, "3"),
+            ("我们今天下午一起去公园散bu'ran", 6.485, "4"),
+            ("我们今天下午一起去公园散bu", 5.647, "4"),
+            ("我们今天下午一起去", 4.040, "4"),
+            ("我们今天下午一qi'qu", 3.262, "5"),
+            ("我们今天下午一r", 2.207, "6"),
+            ("我们今天下午一", 1.829, "6"),
+            ("我们今天xia'wu", 1.046, "7"),
+            ("我们今天xi", 0.554, "7"),
+            ("我们jin'tian", 0, "8")
+        ]
+        let entries = inputs.enumerated().map { index, input in
+            TranslationHistoryEntry(
+                id: Int64(index), createdAt: Date(timeIntervalSince1970: 1_800_000_000 + input.1),
+                sourceLanguage: .chinese, targetLanguage: .english,
+                sourceText: input.0, translatedText: "test", revisionID: input.2)
+        }
+        let rows = HistoryDayGroup(day: entries[0].createdAt, entries: entries).displayRows
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows.first?.entry, entries.first)
+        XCTAssertEqual(rows.first?.earlier, Array(entries.dropFirst()))
+    }
+
+    func testClipboardLimitRespectsGraphemeBoundaries() {
+        let text = String(repeating: "界", count: 1999) + "👩‍💻"
+        XCTAssertFalse(ClipboardExcerpt(text).truncated)
+        let clip = ClipboardExcerpt(text + "。")
+        XCTAssertTrue(clip.truncated)
+        XCTAssertEqual(clip.text, text)
+        for lang in UILanguage.allCases { XCTAssertTrue(L10n.truncatedClip(lang).contains("2000")) }
+    }
+
     func testRetentionPrunesExpiredRowsWhenRecording() async throws {
         let (store, cleanup) = try makeStore()
         defer { cleanup() }
@@ -230,25 +367,6 @@ final class TranslationHistoryTests: XCTestCase {
         return contents.filter { $0.hasPrefix("history-") && $0.hasSuffix(".sqlite") }.sorted()
     }
 
-    func testMarkKeptFlagsNewestRowAndALaterInsert() async throws {
-        let (store, cleanup) = try makeStore()
-        defer { cleanup() }
-        _ = try await store.record(
-            sourceText: "甲", translatedText: "A", sourceLanguage: .chinese, targetLanguage: .english)
-        _ = try await store.record(
-            sourceText: "甲", translatedText: "A", sourceLanguage: .chinese, targetLanguage: .english)
-        let marked = try await store.markKept(sourceText: "甲", translatedText: "A")
-        let id = try XCTUnwrap(marked)
-        let kept = try await store.load(retention: .forever).filter(\.kept)
-        XCTAssertEqual(kept.map(\.id), [id])
-
-        let missing = try await store.markKept(sourceText: "乙", translatedText: "B")
-        XCTAssertNil(missing)
-        let later = try await store.record(
-            sourceText: "乙", translatedText: "B", sourceLanguage: .chinese, targetLanguage: .english)
-        XCTAssertEqual(later?.kept, true)
-    }
-
     func testMarkdownExportGroupsByDateAndEscapesCells() {
         let entries = [
             TranslationHistoryEntry(
@@ -262,7 +380,7 @@ final class TranslationHistoryTests: XCTestCase {
 
         let output = TranslationHistoryExporter.markdown(entries, language: .chinese)
 
-        XCTAssertTrue(output.contains("| 序号 | 原文 | 译文 | 留下 |"))
+        XCTAssertTrue(output.contains("| 序号 | 原文 | 译文 |"))
         XCTAssertTrue(output.contains("first\\|line<br>second"))
         XCTAssertFalse(output.contains("条"))
     }

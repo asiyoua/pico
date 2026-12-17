@@ -29,7 +29,52 @@ struct TranslationHistoryEntry: Identifiable, Equatable, Sendable {
     let targetLanguage: Language
     let sourceText: String
     let translatedText: String
-    var kept: Bool = false
+    var revisionID: String? = nil
+
+    func matches(_ query: String) -> Bool {
+        sourceText.localizedStandardContains(query) || translatedText.localizedStandardContains(query)
+    }
+}
+
+/// Persist only a random group id. The input key can include other text in the field.
+struct HistoryRevisionTracker {
+    private var last: (key: String, text: String, time: Date, id: String)?
+
+    /// During composition the input method replaces a trailing syllable sequence
+    /// with Han characters. Do not treat arbitrary edits to a shared prefix as IME.
+    static func isCompositionEdit(from previous: String, to current: String, elapsed: TimeInterval) -> Bool {
+        guard (0...4).contains(elapsed) else { return false }
+        func isLetter(_ c: Character) -> Bool { c.isASCII && c.isLowercase }
+        func isHan(_ c: Character) -> Bool {
+            c.unicodeScalars.first.map { (0x3400...0x9fff).contains($0.value) } ?? false
+        }
+        func composing(_ draft: String, alongside other: String, retry: Bool) -> Bool {
+            let suffix = draft.reversed().prefix(33).prefix { isLetter($0) || $0 == "'" }
+            guard (3...32).contains(suffix.count), suffix.contains("'"),
+                  suffix.first != "'", suffix.last != "'" else { return false }
+            let stem = draft.dropLast(suffix.count)
+            guard stem.count >= 2, stem.suffix(2).allSatisfy(isHan), other.hasPrefix(stem) else { return false }
+            let rest = other.dropFirst(stem.count)
+            guard let first = rest.first else { return false }
+            if !retry { return isHan(first) }
+            // The IME may reopen a candidate or replace an incomplete syllable.
+            return rest.count <= 4 && (rest.allSatisfy(isHan) || rest.allSatisfy(isLetter))
+        }
+        return composing(previous, alongside: current, retry: false)
+            || (elapsed <= 1.5 && composing(current, alongside: previous, retry: true))
+    }
+
+    mutating func group(key: String?, text: String, now: Date = .now) -> String? {
+        guard let key else { last = nil; return nil }
+        var id = UUID().uuidString
+        if let last, last.key == key, (0...90).contains(now.timeIntervalSince(last.time)),
+            text.hasPrefix(last.text) || last.text.hasPrefix(text) ||
+            Self.isCompositionEdit(from: last.text, to: text, elapsed: now.timeIntervalSince(last.time)) {
+            id = last.id
+        }
+        last = (key, text, now, id)
+        return id
+    }
 }
 
 enum HistoryExportFormat: String, CaseIterable, Identifiable {
@@ -97,7 +142,7 @@ actor TranslationHistoryStore {
                 kept INTEGER NOT NULL DEFAULT 0
             );
             """, database: opened)
-        try Self.ensureKeptColumn(database: opened)
+        try Self.ensureHistoryColumns(database: opened)
         try Self.execute(
             "CREATE INDEX IF NOT EXISTS translation_history_created_at ON translation_history(created_at DESC);",
             database: opened)
@@ -124,17 +169,17 @@ actor TranslationHistoryStore {
         translatedText: String,
         sourceLanguage: Language,
         targetLanguage: Language,
+        revisionID: String? = nil,
         now: Date = .now
     ) throws -> TranslationHistoryEntry? {
         let source = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
         let translation = translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !source.isEmpty, !translation.isEmpty else { return nil }
-        let kept = takePendingKeep(source: source, translation: translation)
 
         let statement = try prepare("""
             INSERT INTO translation_history
-                (created_at, source_language, target_language, source_text, translated_text, kept)
-            VALUES (?, ?, ?, ?, ?, ?);
+                (created_at, source_language, target_language, source_text, translated_text, kept, revision_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?);
             """)
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_double(statement, 1, now.timeIntervalSince1970)
@@ -142,7 +187,8 @@ actor TranslationHistoryStore {
         bind(targetLanguage.rawValue, to: statement, at: 3)
         bind(source, to: statement, at: 4)
         bind(translation, to: statement, at: 5)
-        sqlite3_bind_int(statement, 6, kept ? 1 : 0)
+        sqlite3_bind_int(statement, 6, 0)
+        if let revisionID { bind(revisionID, to: statement, at: 7) }
         try stepDone(statement)
         return TranslationHistoryEntry(
             id: sqlite3_last_insert_rowid(database),
@@ -150,49 +196,7 @@ actor TranslationHistoryStore {
             sourceLanguage: sourceLanguage,
             targetLanguage: targetLanguage,
             sourceText: source,
-            translatedText: translation,
-            kept: kept)
-    }
-
-    /// Marks the newest matching row as kept. If that row has not been
-    /// inserted yet, the next `record` of the same pair is stored as kept.
-    func markKept(sourceText: String, translatedText: String) throws -> Int64? {
-        let source = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let translation = translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !source.isEmpty, !translation.isEmpty else { return nil }
-        let lookup = try prepare("""
-            SELECT id FROM translation_history
-            WHERE source_text = ? AND translated_text = ?
-            ORDER BY id DESC
-            LIMIT 1;
-            """)
-        defer { sqlite3_finalize(lookup) }
-        bind(source, to: lookup, at: 1)
-        bind(translation, to: lookup, at: 2)
-        let step = sqlite3_step(lookup)
-        if step == SQLITE_ROW {
-            let id = sqlite3_column_int64(lookup, 0)
-            let update = try prepare("UPDATE translation_history SET kept = 1 WHERE id = ?;")
-            defer { sqlite3_finalize(update) }
-            sqlite3_bind_int64(update, 1, id)
-            try stepDone(update)
-            return id
-        }
-        if step != SQLITE_DONE { throw databaseError() }
-        if !pendingKeeps.contains(where: { $0.source == source && $0.translation == translation }) {
-            pendingKeeps.append((source, translation))
-            if pendingKeeps.count > 8 { pendingKeeps.removeFirst() }
-        }
-        return nil
-    }
-
-    private var pendingKeeps: [(source: String, translation: String)] = []
-
-    private func takePendingKeep(source: String, translation: String) -> Bool {
-        guard let index = pendingKeeps.lastIndex(where: { $0.source == source && $0.translation == translation })
-        else { return false }
-        pendingKeeps.remove(at: index)
-        return true
+            translatedText: translation, revisionID: revisionID)
     }
 
     /// Newest rows for the history panel, capped at ``displayLimit``.
@@ -206,10 +210,10 @@ actor TranslationHistoryStore {
         try load(retention: retention, limit: nil, now: now)
     }
 
-    func load(retention: HistoryRetention, limit: Int?, now: Date = .now) throws -> [TranslationHistoryEntry] {
+    func load(retention: HistoryRetention, limit: Int?, now: Date = .now, query: String = "") throws -> [TranslationHistoryEntry] {
         try prune(retention: retention, now: now)
         let statement = try prepare("""
-            SELECT id, created_at, source_language, target_language, source_text, translated_text, kept
+            SELECT id, created_at, source_language, target_language, source_text, translated_text, revision_id
             FROM translation_history
             ORDER BY created_at DESC, id DESC
             \(limit == nil ? "" : "LIMIT ?");
@@ -223,7 +227,8 @@ actor TranslationHistoryStore {
             // Rows written by an older build may carry a language code this
             // version does not know. Skip those instead of failing the whole
             // history, which would hide every readable record behind an error.
-            if let entry = self.entry(from: statement) {
+            try Task.checkCancellation()
+            if let entry = self.entry(from: statement), query.isEmpty || entry.matches(query) {
                 entries.append(entry)
             }
             result = sqlite3_step(statement)
@@ -232,6 +237,25 @@ actor TranslationHistoryStore {
             throw databaseError()
         }
         return entries
+    }
+
+    /// Read the original Keep flags before any retention policy can remove them.
+    func legacyKeptEntries() throws -> [TranslationHistoryEntry] {
+        let statement = try prepare("""
+            SELECT id, created_at, source_language, target_language, source_text, translated_text, revision_id
+            FROM translation_history WHERE kept = 1 ORDER BY id ASC;
+            """)
+        defer { sqlite3_finalize(statement) }
+        var rows: [TranslationHistoryEntry] = []
+        while true {
+            switch sqlite3_step(statement) {
+            case SQLITE_ROW:
+                guard let row = entry(from: statement) else { throw TranslationHistoryStoreError.invalidLanguage }
+                rows.append(row)
+            case SQLITE_DONE: return rows
+            default: throw databaseError()
+            }
+        }
     }
 
     private func entry(from statement: OpaquePointer) -> TranslationHistoryEntry? {
@@ -249,23 +273,22 @@ actor TranslationHistoryStore {
             sourceLanguage: sourceLanguage,
             targetLanguage: targetLanguage,
             sourceText: sourceText,
-            translatedText: translatedText,
-            kept: sqlite3_column_int(statement, 6) != 0)
+            translatedText: translatedText, revisionID: sqliteString(statement, column: 6))
     }
 
-    private static func ensureKeptColumn(database: OpaquePointer) throws {
+    private static func ensureHistoryColumns(database: OpaquePointer) throws {
         let info = try prepareStatic("PRAGMA table_info(translation_history);", database: database)
         defer { sqlite3_finalize(info) }
-        var hasKept = false
+        var columns = Set<String>()
         while sqlite3_step(info) == SQLITE_ROW {
-            if let name = sqlite3_column_text(info, 1), String(cString: name) == "kept" {
-                hasKept = true
-            }
+            if let name = sqlite3_column_text(info, 1) { columns.insert(String(cString: name)) }
         }
-        if hasKept { return }
-        try execute(
-            "ALTER TABLE translation_history ADD COLUMN kept INTEGER NOT NULL DEFAULT 0;",
-            database: database)
+        if !columns.contains("kept") {
+            try execute("ALTER TABLE translation_history ADD COLUMN kept INTEGER NOT NULL DEFAULT 0;", database: database)
+        }
+        if !columns.contains("revision_id") {
+            try execute("ALTER TABLE translation_history ADD COLUMN revision_id TEXT;", database: database)
+        }
     }
 
     private static func prepareStatic(_ sql: String, database: OpaquePointer) throws -> OpaquePointer {
@@ -353,6 +376,52 @@ actor TranslationHistoryStore {
         }
     }
 
+    func delete(_ entry: TranslationHistoryEntry) throws {
+        try delete([entry])
+    }
+
+    /// Reuse one statement and transaction per database. Match the
+    /// timestamp too, as an old snapshot could have a different sequence of ids.
+    func delete(_ batch: [TranslationHistoryEntry]) throws {
+        guard !batch.isEmpty else { return }
+        func erase(from db: OpaquePointer) throws {
+            try Self.execute("PRAGMA secure_delete = ON;", database: db)
+            let stmt = try Self.prepareStatic(
+                "DELETE FROM translation_history WHERE id = ? AND abs(created_at - ?) < 0.00001;", database: db)
+            defer { sqlite3_finalize(stmt) }
+            try Self.execute("BEGIN IMMEDIATE;", database: db)
+            do {
+                for entry in batch {
+                    guard sqlite3_reset(stmt) == SQLITE_OK,
+                          sqlite3_bind_int64(stmt, 1, entry.id) == SQLITE_OK,
+                          sqlite3_bind_double(stmt, 2, entry.createdAt.timeIntervalSince1970) == SQLITE_OK,
+                          sqlite3_step(stmt) == SQLITE_DONE else {
+                        throw TranslationHistoryStoreError.unavailable(String(cString: sqlite3_errmsg(db)))
+                    }
+                }
+                try Self.execute("COMMIT;", database: db)
+            } catch {
+                try? Self.execute("ROLLBACK;", database: db)
+                throw error
+            }
+        }
+        if FileManager.default.fileExists(atPath: backupsDirectoryURL.path) {
+            for url in try FileManager.default.contentsOfDirectory(
+                at: backupsDirectoryURL, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            where Self.snapshotDate(fromFileName: url.lastPathComponent) != nil {
+                let flags = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard flags.isRegularFile == true, flags.isSymbolicLink != true else { continue }
+                var handle: OpaquePointer?
+                defer { sqlite3_close(handle) }
+                guard sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let db = handle else {
+                    throw TranslationHistoryStoreError.unavailable(url.lastPathComponent)
+                }
+                try erase(from: db)
+            }
+        }
+        try erase(from: database)
+    }
+
     /// Removes every row and vacuums so deleted text leaves no residue in
     /// free pages of the database file. Snapshots go too — leaving them was
     /// the gap between 「一键清空」 and what stayed on disk.
@@ -428,18 +497,24 @@ final class TranslationHistoryController: ObservableObject {
     @Published private(set) var errorMessage: String?
 
     private let store: TranslationHistoryStore?
-    private var keptIDs: Set<Int64> = []
+    // Loading, exporting and recording can also prune. All paths wait for the
+    // same import, including a clear request made immediately after launch.
+    private let migration: Task<Void, Error>?
 
     /// True while the panel is showing a capped slice of a larger table, so
     /// the UI can say so instead of implying the rest was deleted.
     @Published private(set) var isTruncated = false
 
-    init(databaseURL: URL? = nil) {
+    init(databaseURL: URL? = nil, kept: KeptSentenceController) {
         do {
-            store = try TranslationHistoryStore(databaseURL: databaseURL ?? TranslationHistoryStore.defaultDatabaseURL())
+            let history = try TranslationHistoryStore(databaseURL: databaseURL ?? TranslationHistoryStore.defaultDatabaseURL())
+            store = history
+            migration = Task { try await kept.prepare(from: history) }
         } catch {
             store = nil
+            migration = nil
             errorMessage = error.localizedDescription
+            Task { await kept.reload() }
         }
     }
 
@@ -448,6 +523,7 @@ final class TranslationHistoryController: ObservableObject {
         guard let store else { return }
         Task {
             do {
+                try await migration?.value
                 try await store.startupMaintenance(retention: retention)
             } catch {
                 DiagnosticLog.write("history maintenance failed")
@@ -459,6 +535,7 @@ final class TranslationHistoryController: ObservableObject {
         guard let store else { return }
         Task {
             do {
+                try await migration?.value
                 let loaded = try await store.load(retention: retention)
                 entries = loaded
                 isTruncated = loaded.count >= TranslationHistoryStore.displayLimit
@@ -476,18 +553,18 @@ final class TranslationHistoryController: ObservableObject {
         translatedText: String,
         sourceLanguage: Language,
         targetLanguage: Language,
+        revisionID: String? = nil,
         retention: HistoryRetention
     ) {
         guard let store else { return }
         Task {
             do {
-                guard var entry = try await store.record(
+                guard let entry = try await store.record(
                     sourceText: sourceText,
                     translatedText: translatedText,
                     sourceLanguage: sourceLanguage,
-                    targetLanguage: targetLanguage)
+                    targetLanguage: targetLanguage, revisionID: revisionID)
                 else { return }
-                if keptIDs.contains(entry.id) { entry.kept = true }
                 entries.insert(entry, at: 0)
                 if entries.count > TranslationHistoryStore.displayLimit {
                     entries.removeLast(entries.count - TranslationHistoryStore.displayLimit)
@@ -495,6 +572,7 @@ final class TranslationHistoryController: ObservableObject {
                 }
                 errorMessage = nil
                 // 保留期清理：每小时最多一次，顺带把列表里过期的那几条摘掉
+                try await migration?.value
                 try? await store.pruneIfDue(retention: retention)
                 if let cutoff = retention.cutoffDate(now: .now) {
                     entries.removeAll { $0.createdAt < cutoff }
@@ -505,29 +583,38 @@ final class TranslationHistoryController: ObservableObject {
         }
     }
 
-    /// Marks the sentence the user wrote back into the input field.
-    func markKept(sourceText: String, translatedText: String) {
-        guard let store else { return }
+    /// Every retained row, for export. The panel keeps only the newest slice,
+    /// so exporting what is on screen would silently drop the rest.
+    func allEntries(retention: HistoryRetention) async throws -> [TranslationHistoryEntry] {
+        guard let store else {
+            throw TranslationHistoryStoreError.unavailable(errorMessage ?? "Unable to open history database.")
+        }
+        try await migration?.value
+        return try await store.loadAll(retention: retention)
+    }
+
+    func search(_ query: String, retention: HistoryRetention) async throws -> [TranslationHistoryEntry] {
+        guard let store else { throw TranslationHistoryStoreError.unavailable(errorMessage ?? "History unavailable") }
+        try await migration?.value
+        return try await store.load(retention: retention, limit: nil, query: query)
+    }
+
+    @Published private(set) var deletionCount = 0
+
+    func delete(_ batch: [TranslationHistoryEntry], retention: HistoryRetention) {
+        guard let store, !batch.isEmpty else { return }
         Task {
             do {
-                if let id = try await store.markKept(sourceText: sourceText, translatedText: translatedText) {
-                    keptIDs.insert(id)
-                    if let index = entries.firstIndex(where: { $0.id == id }) {
-                        entries[index].kept = true
-                    }
-                }
-                errorMessage = nil
+                try await migration?.value
+                try await store.delete(batch)
+                let ids = Set(batch.map(\.id))
+                entries.removeAll { ids.contains($0.id) }
+                deletionCount += 1
+                reload(retention: retention)
             } catch {
                 errorMessage = error.localizedDescription
             }
         }
-    }
-
-    /// Every retained row, for export. The panel keeps only the newest slice,
-    /// so exporting what is on screen would silently drop the rest.
-    func allEntries(retention: HistoryRetention) async -> [TranslationHistoryEntry] {
-        guard let store else { return [] }
-        return (try? await store.loadAll(retention: retention)) ?? entries
     }
 
     /// Deletes every history row immediately, on explicit user request.
@@ -536,6 +623,7 @@ final class TranslationHistoryController: ObservableObject {
         guard let store else { return }
         Task {
             do {
+                try await migration?.value
                 try await store.deleteAll()
                 entries = []
                 isTruncated = false
@@ -566,31 +654,22 @@ enum TranslationHistoryExporter {
         var output = "# \(L10n.historyExportTitle(language))\n"
         for group in dayGroups(entries) {
             output += "\n## \(dayString(group.day))\n\n"
-            output += "| \(L10n.historyIndex(language)) | \(L10n.historyOriginal(language)) | \(L10n.historyTranslation(language)) | \(L10n.historyKept(language)) |\n"
-            output += "| --- | --- | --- | --- |\n"
+            output += "| \(L10n.historyIndex(language)) | \(L10n.historyOriginal(language)) | \(L10n.historyTranslation(language)) |\n"
+            output += "| --- | --- | --- |\n"
             for (index, entry) in group.entries.enumerated() {
-                let kept = entry.kept ? L10n.historyKept(language) : ""
-                output += "| \(index + 1) | \(markdownCell(entry.sourceText)) | \(markdownCell(entry.translatedText)) | \(kept) |\n"
+                output += "| \(index + 1) | \(markdownCell(entry.sourceText)) | \(markdownCell(entry.translatedText)) |\n"
             }
         }
         return output
     }
 
     private static func xlsx(_ entries: [TranslationHistoryEntry], language: UILanguage, to url: URL) throws {
-        var rows: [[String]] = [[L10n.historyExportTitle(language), "", "", ""]]
+        var rows: [[String]] = [[L10n.historyExportTitle(language), "", ""]]
         for group in dayGroups(entries) {
-            rows.append([dayString(group.day), "", "", ""])
-            rows.append([
-                L10n.historyIndex(language), L10n.historyOriginal(language), L10n.historyTranslation(language),
-                L10n.historyKept(language),
-            ])
+            rows.append([dayString(group.day), "", ""])
+            rows.append([L10n.historyIndex(language), L10n.historyOriginal(language), L10n.historyTranslation(language)])
             for (index, entry) in group.entries.enumerated() {
-                rows.append([
-                    String(index + 1),
-                    excelCell(entry.sourceText),
-                    excelCell(entry.translatedText),
-                    entry.kept ? L10n.historyKept(language) : "",
-                ])
+                rows.append([String(index + 1), excelCell(entry.sourceText), excelCell(entry.translatedText)])
             }
         }
         let archive = [

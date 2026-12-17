@@ -233,6 +233,47 @@ enum MarkdownCard {
         return plain
     }
 
+    /// 历史记录的一格只用一个 Text，整列共享行数限制，避免每个块都占满预览。
+    static func historyText(_ text: String) -> AttributedString {
+        let document = parse(text)
+        guard document.isMarkdown || text.contains("`") || text.contains("](") else {
+            return AttributedString(text)
+        }
+        var result = AttributedString()
+        func append(_ line: AttributedString) {
+            if !result.characters.isEmpty { result.append(AttributedString("\n")) }
+            result.append(line)
+        }
+        func styled(_ value: String, weight: Font.Weight = .regular) -> AttributedString {
+            // 复用本地行内渲染，但不对原文套用翻译卡片的破损标记修复。
+            convertedInline(value, base: .system(size: 13, weight: weight), accent: .accentColor)
+        }
+        for block in document.blocks {
+            switch block {
+            case .heading(_, let title):
+                append(styled(title, weight: .bold))
+            case .paragraph(let value):
+                append(styled(value))
+            case .bullet(let items):
+                for item in items {
+                    let indent = String(repeating: " ", count: min(item.indent, 8))
+                    append(AttributedString(indent + "• ") + styled(item.text))
+                }
+            case .ordered(let items):
+                for item in items { append(AttributedString("\(item.number). ") + styled(item.text)) }
+            case .quote(let value):
+                append(AttributedString("│ ") + styled(value))
+            case .code(let value):
+                var code = AttributedString(value)
+                code.swiftUI.font = .system(size: 13, design: .monospaced)
+                append(code)
+            case .divider:
+                append(AttributedString("───"))
+            }
+        }
+        return result.characters.isEmpty ? AttributedString(text) : result
+    }
+
     // MARK: - 行模式匹配
 
     private static func headingMatch(_ line: String) -> (level: Int, content: String)? {

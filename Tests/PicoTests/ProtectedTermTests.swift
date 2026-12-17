@@ -23,7 +23,22 @@ final class ProtectedTermTests: XCTestCase {
         let stitched = try await ProtectedTermShield.preserving(text, terms: ["llama.cpp"]) { piece in
             piece.contains("⟦") ? "丢掉了" : "[\(piece)]"
         }
-        XCTAssertEqual(stitched, "[用 ]llama.cpp[ 跑]")
+        XCTAssertEqual(stitched, "[用] llama.cpp [跑]")
+    }
+
+    func testFallbackKeepsWordBoundariesWhenEngineTrimsWhitespace() async throws {
+        let result = try await ProtectedTermShield.preserving("use Swift today", terms: ["Swift"]) { piece in
+            piece.contains("⟦") ? "missing marker" : piece.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        XCTAssertEqual(result, "use Swift today")
+    }
+
+    func testLiteralPlaceholderAndMultilineSpacingArePreserved() async throws {
+        let text = "⟦0⟧  Swift\n\tand Pico"
+        let result = try await ProtectedTermShield.preserving(text, terms: ["Swift", "Pico"]) {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        XCTAssertEqual(result, text)
     }
 
     func testImportAppendsNewTermsAndSkipsDuplicates() {

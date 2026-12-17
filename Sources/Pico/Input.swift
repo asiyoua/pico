@@ -198,6 +198,8 @@ public struct InputSessionID: Hashable, Sendable {
         logger.info(
             "focused app pid=\(pid, privacy: .public) bundle=\(app.bundleIdentifier ?? "unknown", privacy: .public)")
         onFocusChanged?()
+        // Never translate text typed into Pico's own search or settings fields.
+        guard pid != ProcessInfo.processInfo.processIdentifier else { return }
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, Self.messagingTimeout)
         focusedApp = appElement
@@ -384,6 +386,7 @@ public struct InputSessionID: Hashable, Sendable {
     private func readFocusedText(force: Bool) -> (snapshot: TextSnapshot, session: InputSessionID, screen: NSScreen?)?
     {
         guard let app = NSWorkspace.shared.frontmostApplication,
+            app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
             !excludedBundleIDs.contains(app.bundleIdentifier ?? "")
         else { return nil }
         guard let element = focused else { return nil }

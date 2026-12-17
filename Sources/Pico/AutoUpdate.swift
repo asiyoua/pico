@@ -176,7 +176,7 @@ final class AutoUpdateController: ObservableObject {
         case .installing:
             return L10n.autoUpdateInstalling(lang)
         case .failed(let message):
-            return "\(L10n.autoUpdateFailed(lang))：\(message)"
+            return L10n.autoUpdateFailed(lang) + (lang == .chinese ? "：" : ": ") + message
         }
     }
 
@@ -603,7 +603,7 @@ private struct UpdatePromptView: View {
     private var availableContent: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 14) {
-                Image(nsImage: NSApp.applicationIconImage)
+                Image(nsImage: PicoLogo.image)
                     .resizable()
                     .frame(width: 64, height: 64)
                 VStack(alignment: .leading, spacing: 3) {
@@ -748,5 +748,175 @@ private struct UpdatePromptView: View {
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+    }
+}
+
+// MARK: - First launch after a feature update
+
+enum UpgradeCelebration {
+    // Earlier releases did not record their version. Only existing users inherit this baseline.
+    static func recordLaunch(
+        version: String, onboarded: Bool, canPresent: Bool = true, defaults: UserDefaults = .standard
+    ) -> Bool {
+        let key = "highestLaunchedPicoVersion"
+        guard let current = featureLine(version) else { return false }
+        let previous = defaults.string(forKey: key) ?? "1.0.9"
+        guard let prior = featureLine(previous) else {
+            defaults.set(version, forKey: key)
+            return false
+        }
+        guard UpdateChecker.compare(local: previous, remoteTag: version) == .remoteNewer else { return false }
+        // A fresh install always establishes a baseline. A blocked upgrade can retry next launch.
+        let celebrate = onboarded && current != prior
+        guard !celebrate || canPresent else { return false }
+        defaults.set(version, forKey: key)
+        return celebrate
+    }
+
+    static func featureLine(_ version: String) -> [Int]? {
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3, UpdateChecker.compare(local: "0", remoteTag: version) == .remoteNewer,
+              let major = Int(parts[0]), let minor = Int(parts[1]) else { return nil }
+        return [major, minor]
+    }
+}
+
+struct UpgradeCelebrationView: View {
+    let version: String
+    let language: UILanguage
+    let dismiss: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var start = Date()
+    @State private var finished = false
+
+    var body: some View {
+        let still = reduceMotion || finished
+        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: still)) { timeline in
+            let seconds = still ? 0 : max(0, timeline.date.timeIntervalSince(start))
+            ZStack {
+                if !still {
+                    UpgradeConfetti(seconds: seconds)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+                UpgradeCard(version: version, language: language, seconds: seconds, dismiss: dismiss)
+            }
+        }
+        .frame(width: 392, height: 212)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .task {
+            start = .now
+            try? await Task.sleep(for: .milliseconds(2400))
+            finished = true
+        }
+    }
+}
+
+/// Diminishing jumps with a brief compression at each landing.
+/// The bottom of the icon stays planted during compression.
+struct UpgradeBounce {
+    var lift = 0.0
+    var stretch = 1.0
+    var tilt = 0.0
+
+    init(seconds: Double) {
+        guard seconds > 0, seconds < 1.25 else { return }
+        let jumps = [(0.14, 0.58, 18.0, -5.0), (0.73, 1.01, 7.0, 2.6), (1.10, 1.22, 1.6, -0.7)]
+        for (launch, landing, height, angle) in jumps where seconds >= launch && seconds <= landing {
+            let t = (seconds - launch) / (landing - launch)
+            let arc = 4 * t * (1 - t)
+            lift = height * arc
+            tilt = angle * arc
+            stretch += height * 0.006 * sin(.pi * t) * cos(2 * .pi * t) * 0.45
+        }
+        for (start, end, depth) in [(0.0, 0.14, 0.13), (0.58, 0.73, 0.17),
+                                    (1.01, 1.10, 0.07), (1.22, 1.25, 0.012)] where seconds >= start && seconds <= end {
+            let t = (seconds - start) / (end - start)
+            stretch -= depth * sin(.pi * t)
+        }
+    }
+}
+
+struct UpgradeCard: View {
+    let version: String
+    let language: UILanguage
+    let seconds: Double
+    let dismiss: () -> Void
+
+    private var summary: String {
+        if UpgradeCelebration.featureLine(version) == [1, 1] {
+            return language == .chinese
+                ? "嘿，我又学会了两个新本领！\n替你留住喜欢的句子，陪你找回从前的文字。"
+                : "Hey, I’ve learned two new tricks!\nI can save your favorites and find past translations."
+        }
+        return language == .chinese ? "很高兴又和你见面。" : "Thanks for using Pico."
+    }
+
+    var body: some View {
+        let bounce = UpgradeBounce(seconds: seconds)
+        VStack(spacing: 10) {
+            Image(nsImage: PicoLogo.image).resizable().frame(width: 80, height: 80)
+                .scaleEffect(x: 1 / bounce.stretch, y: bounce.stretch, anchor: .bottom)
+                .rotationEffect(.degrees(bounce.tilt))
+                .offset(y: -bounce.lift)
+                .accessibilityHidden(true)
+            Text(language == .chinese ? "Pico \(version) 来啦！" : "Pico \(version) is here!")
+                .font(.system(size: 19, weight: .bold))
+                .multilineTextAlignment(.center)
+                .minimumScaleFactor(0.8)
+            Text(summary)
+                .font(.system(size: 13))
+                .lineSpacing(3)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding(.horizontal, 18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .topTrailing) {
+            Button(action: dismiss) {
+                Image(systemName: "xmark.circle.fill")
+                    .symbolRenderingMode(.hierarchical)
+                    .font(.system(size: 17))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30, height: 30)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(language == .chinese ? "关闭" : "Close")
+            .padding(8)
+        }
+    }
+}
+
+struct UpgradeConfetti: View {
+    let seconds: Double
+    private static let colors: [Color] = [.blue, .orange, .pink, .mint, .purple, .yellow]
+
+    var body: some View {
+        Canvas { context, size in
+            // Two staggered bursts. Fixed seeds keep the flight paths stable between frames.
+            for i in 0..<104 {
+                let side = i % 2 == 0 ? 1.0 : -1.0
+                let delay = (side < 0 ? 0.13 : 0) + Double(i % 7) * 0.016
+                let t = seconds - delay
+                guard t > 0, t < 2.1 else { continue }
+                let phase = Double(i) * 2.399963
+                let angle = -1.52 + Double(i * 31 % 103) * 0.027
+                let speed = 125 + Double(i * 47 % 137)
+                let travel = speed * (1 - exp(-1.55 * t)) / 1.55
+                let x = size.width / 2 - side * 112 + side * sin(angle) * travel + 6 * sin(phase + 6 * t)
+                let y = 91 - cos(angle) * travel + 102 * t * t
+                guard y < size.height else { continue }
+                var particle = context
+                particle.opacity = min(1, (2.1 - t) * 2) * (y > 109 ? 0.28 : 0.95)
+                particle.translateBy(x: x, y: y)
+                particle.rotate(by: .radians(phase + t * (i % 3 == 0 ? -6 : 8)))
+                let width = 1 + 3 * abs(cos(phase + t * 7))
+                let rect = CGRect(x: -width / 2, y: -4, width: width, height: i % 4 == 0 ? 4 : 8)
+                particle.fill(Path(roundedRect: rect, cornerRadius: i % 4 == 0 ? 2 : 0.7),
+                              with: .color(Self.colors[i % Self.colors.count]))
+            }
+        }
     }
 }

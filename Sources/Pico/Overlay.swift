@@ -17,7 +17,7 @@ private struct WindowDragCatcherRepresentable: NSViewRepresentable {
     var excludesHandle: Bool
     /// 钉住按钮当前是否可见（悬停或已钉住）：可见时头部命中区再让出一键
     var pinChipVisible: Bool
-    /// 「留下」在有原文的卡片上常显，命中区要比只有复制和关闭时更宽
+    /// Keep 在有原文的卡片上常显，命中区要比只有复制和关闭时更宽
     var keepChipVisible: Bool
 
     func makeNSView(context: Context) -> WindowDragCatcherView {
@@ -100,7 +100,7 @@ final class WindowDragCatcherView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
         let width = bounds.width, height = bounds.height
-        // 右上角按钮都要穿透拖拽层。复制+关闭 70pt；「留下」常显再加 42pt；
+        // 右上角按钮都要穿透拖拽层。复制+关闭 70pt；Keep 常显再加 42pt；
         // 钉住键只在悬停或已钉住时出现，再加 34pt。
         var chipsWidth: CGFloat = keepChipVisible ? 112 : 70
         if pinChipVisible { chipsWidth += 34 }
@@ -276,10 +276,11 @@ struct TranslationOverlayView: View {
     var onResizeEnd: (CGFloat) -> Void = { _ in }
     /// 钉住/解除钉住当前卡片。
     var onTogglePin: () -> Void = {}
-    /// 有原文时才显示「留下」。点一下把这一对原文和译文标进历史。
+    /// 有原文时才显示 Keep。点一下把这一对原文和译文收进句子集。
     var showsKeep: Bool = false
     var contentKept: Bool = false
-    var keepTitle: String = "留下"
+    var keepTitle: String = "Keep"
+    var truncationNotice: String? = nil
     var onKeep: () -> Void = {}
 
     @State private var closeHovered = false
@@ -302,10 +303,16 @@ struct TranslationOverlayView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Text("PICO")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .tracking(1.6)
-                    .foregroundStyle(theme.accentColor)
+                if let truncationNotice {
+                    Text(truncationNotice)
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("PICO")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .tracking(1.6)
+                        .foregroundStyle(theme.accentColor)
+                }
                 Spacer(minLength: 8)
                 Button(action: onTogglePin) {
                     Image(systemName: contentPinned ? "pin.fill" : "pin")
@@ -490,9 +497,10 @@ final class OverlayPanel: NSPanel {
         var isPinned = false
         /// 钉住（不自动隐藏，关闭才消失）；与 isPinned（位置保持）语义不同
         var contentPinned = false
-        /// 浮窗上点过「留下」。译文一变就清掉，避免旧标记贴到新句子上。
-        var kept = false
         var sourceText = ""
+        var truncated = false
+        var sourceLanguage: Language = .chinese
+        var targetLanguage: Language = .english
         var usesAnchor = false
         var hideTask: Task<Void, Never>?
         /// Lets us detach the didMove observer when the entry goes away.
@@ -565,8 +573,8 @@ final class OverlayPanel: NSPanel {
     /// Invoked after the overlay's copy button writes text to the pasteboard,
     /// so the owner can resync its clipboard watcher and avoid a feedback loop.
     var onCopyToPasteboard: ((String) -> Void)?
-    /// 浮窗「留下」：把这一对原文和译文交给历史。
-    var onKeepSentence: ((String, String) -> Void)?
+    /// 浮窗 Keep：把这一对原文和译文放进单独的句子集。
+    var onKeepSentence: ((String, String, Language, Language) -> Void)?
     var interfaceLanguage: UILanguage = .chinese
     /// Recreates every panel's content so theme/surface changes apply to
     /// overlays that are already on screen.
@@ -578,15 +586,20 @@ final class OverlayPanel: NSPanel {
         relayout()
     }
     func show(_ text: String, on screen: NSScreen?) { show(text, key: UUID().uuidString, on: screen) }
-    func show(_ text: String, key: String, on screen: NSScreen?, avoid: NSRect? = nil, source: String = "") {
+    func show(
+        _ text: String, key: String, on screen: NSScreen?, avoid: NSRect? = nil, source: String = "",
+        sourceLanguage: Language = .chinese, targetLanguage: Language = .english, truncated: Bool = false
+    ) {
         guard !text.isEmpty else {
             hideUnpinned()
             return
         }
         if let existing = entries.first(where: { $0.key == key }) {
-            if existing.text != text || existing.sourceText != source { existing.kept = false }
             existing.text = text
             existing.sourceText = source
+            existing.truncated = truncated
+            existing.sourceLanguage = sourceLanguage
+            existing.targetLanguage = targetLanguage
             existing.screen = screen ?? existing.screen ?? NSScreen.main
             existing.avoid = avoid
             installContent(for: existing)
@@ -622,6 +635,9 @@ final class OverlayPanel: NSPanel {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         let entry = Entry(id: id, key: key, panel: panel, screen: target, avoid: avoid, text: text)
         entry.sourceText = source
+        entry.truncated = truncated
+        entry.sourceLanguage = sourceLanguage
+        entry.targetLanguage = targetLanguage
         entry.moveObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didMoveNotification, object: panel, queue: .main
         ) { [weak self, weak panel] _ in
@@ -735,20 +751,41 @@ final class OverlayPanel: NSPanel {
                 self?.togglePin(of: id)
             },
             showsKeep: !(entry?.sourceText ?? "").isEmpty,
-            contentKept: entry?.kept ?? false,
-            keepTitle: L10n.historyKept(interfaceLanguage),
+            contentKept: entry.map(isKept) ?? false,
+            keepTitle: L10n.keptAction(interfaceLanguage),
+            truncationNotice: entry?.truncated == true ? L10n.truncatedClip(interfaceLanguage) : nil,
             onKeep: { [weak self] in
                 self?.keep(id)
             })
     }
 
-    /// 把当前卡片的原文和译文标成留下，并立刻换上已留下的颜色。
+    private struct SentencePair: Hashable {
+        let source: String
+        let translation: String
+    }
+    private var keptPairs: Set<SentencePair> = []
+
+    private func isKept(_ entry: Entry) -> Bool {
+        keptPairs.contains(SentencePair(
+            source: entry.sourceText.trimmingCharacters(in: .whitespacesAndNewlines),
+            translation: entry.text.trimmingCharacters(in: .whitespacesAndNewlines)))
+    }
+
+    /// Only confirmed writes change the highlight. Keep the hosting view, so
+    /// saving a sentence never resets a resized card or interrupts hover.
+    func updateKeptSentences(_ sentences: [KeptSentence]) {
+        keptPairs = Set(sentences.map { SentencePair(source: $0.sourceText, translation: $0.translatedText) })
+        for entry in entries {
+            guard let host = entry.panel.contentView as? NSHostingView<TranslationOverlayView> else { continue }
+            let saved = isKept(entry)
+            if host.rootView.contentKept != saved { host.rootView.contentKept = saved }
+        }
+    }
+
     private func keep(_ id: UUID) {
         guard let entry = entries.first(where: { $0.id == id }) else { return }
-        guard !entry.sourceText.isEmpty, !entry.kept else { return }
-        entry.kept = true
-        onKeepSentence?(entry.sourceText, entry.text)
-        installContent(for: entry)
+        guard !entry.sourceText.isEmpty, !isKept(entry) else { return }
+        onKeepSentence?(entry.sourceText, entry.text, entry.sourceLanguage, entry.targetLanguage)
     }
 
     private func screenForEntry(_ id: UUID) -> NSScreen? {

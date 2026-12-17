@@ -2,6 +2,10 @@ import AppKit
 import Foundation
 import ServiceManagement
 
+enum HistoryPreviewLines: Int, CaseIterable {
+    case one = 1, two, three
+}
+
 enum OverlayTextSize: String, CaseIterable {
     case small = "Small"
     case medium = "Medium"
@@ -346,6 +350,12 @@ struct ReplaceShortcut: Equatable, Sendable {
             defaults.set(translationSpeed, forKey: "translationSpeed")
         }
     }
+    @Published var recordHistory: Bool {
+        didSet { defaults.set(recordHistory, forKey: "recordHistory") }
+    }
+    @Published var historyPreviewLines: HistoryPreviewLines {
+        didSet { defaults.set(historyPreviewLines.rawValue, forKey: "historyPreviewLines") }
+    }
     @Published var historyRetention: HistoryRetention {
         didSet {
             defaults.set(historyRetention.rawValue, forKey: "historyRetention")
@@ -451,6 +461,11 @@ struct ReplaceShortcut: Equatable, Sendable {
     /// the selected retention period.
     var onHistoryRetentionChanged: (() -> Void)?
     var onProtectedTermsChanged: (() -> Void)?
+
+    /// Reserve disabled actions too, so re-enabling them cannot steal Pause.
+    func shortcutIsAssigned(_ shortcut: ReplaceShortcut) -> Bool {
+        [replaceShortcut, copyShortcut, translateShortcut, clipboardShortcut, pauseShortcut].contains(shortcut)
+    }
     private let defaults = UserDefaults.standard
 
     init() {
@@ -488,6 +503,8 @@ struct ReplaceShortcut: Equatable, Sendable {
         let speedValue = TranslationSpeed(rawValue: defaults.object(forKey: "translationSpeed") as? Int ?? 450)?.rawValue
             ?? TranslationSpeed.balanced.rawValue
         translationSpeed = speedValue
+        recordHistory = defaults.object(forKey: "recordHistory") as? Bool ?? true
+        historyPreviewLines = HistoryPreviewLines(rawValue: defaults.integer(forKey: "historyPreviewLines")) ?? .two
         historyRetention = HistoryRetention(rawValue: defaults.string(forKey: "historyRetention") ?? "") ?? .sevenDays
         translationTiming =
             TranslationTiming(rawValue: defaults.string(forKey: "translationTiming") ?? TranslationTiming.pause.rawValue)

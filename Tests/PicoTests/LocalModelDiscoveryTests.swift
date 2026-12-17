@@ -3,6 +3,18 @@ import XCTest
 @testable import Pico
 
 final class LocalModelDiscoveryTests: XCTestCase {
+    func testSwitchingProvidersUpdatesOnlyTheDefaultAddress() {
+        var model = LLMModelConfiguration(name: "", provider: .custom, baseURL: "", model: "")
+        model.selectProvider(.deepSeek)
+        XCTAssertEqual(model.baseURL, LLMProvider.deepSeek.defaultBaseURL)
+        model.selectProvider(.anthropic)
+        XCTAssertEqual(model.baseURL, LLMProvider.anthropic.defaultBaseURL)
+        XCTAssertTrue(model.model.isEmpty)
+        model.baseURL = "http://127.0.0.1:1234/v1"
+        model.selectProvider(.openAICompatible)
+        XCTAssertEqual(model.baseURL, "http://127.0.0.1:1234/v1")
+    }
+
     func testParsesOpenAIModelList() throws {
         let data = Data(#"{"data":[{"id":"qwen2.5:7b"},{"id":"  "},{"id":"qwen2.5:7b"}]}"#.utf8)
         XCTAssertEqual(LocalModelListParser.modelIDs(in: data), ["qwen2.5:7b"])

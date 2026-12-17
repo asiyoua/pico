@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import Pico
 
@@ -22,6 +23,41 @@ final class OverlayCoordinatorRenderingTests: XCTestCase {
     private static func longChineseText(lines: Int = 120) -> String {
         (1...lines).map { "第\($0)句，这是一段用于验证浮窗高度上限的中文长文本，翻译后应当变成一段更长的英文并且只在卡片内部滚动。" }
             .joined(separator: " ")
+    }
+
+    func testKeepDoesNotClaimSuccessUntilStoreConfirms() throws {
+        coordinator.neverHide = true
+        coordinator.show("A", key: "keep", on: NSScreen.main, source: "甲")
+        let host = try XCTUnwrap(coordinator.panelContentViews.first as? NSHostingView<TranslationOverlayView>)
+        var requests = 0
+        coordinator.onKeepSentence = { _, _, _, _ in requests += 1 }
+        host.rootView.onKeep()
+        let current = try XCTUnwrap(coordinator.panelContentViews.first as? NSHostingView<TranslationOverlayView>)
+        XCTAssertFalse(current.rootView.contentKept)
+        current.rootView.onKeep()
+        XCTAssertEqual(requests, 2, "The same card must allow retry after a failed write")
+    }
+
+    func testPinnedCardTracksKeepRemovalResaveAndChangingText() throws {
+        coordinator.show("A", key: "keep", on: NSScreen.main, source: " 甲 ")
+        coordinator.togglePin(of: try XCTUnwrap(coordinator.shownEntryIDs.first))
+        let host = try XCTUnwrap(coordinator.panelContentViews.first as? NSHostingView<TranslationOverlayView>)
+        var requests = 0
+        coordinator.onKeepSentence = { _, _, _, _ in requests += 1 }
+        let saved = KeptSentence(id: 1, createdAt: .now, sourceLanguage: .chinese,
+            targetLanguage: .english, sourceText: "甲", translatedText: "A")
+        coordinator.updateKeptSentences([saved])
+        XCTAssertTrue(host.rootView.contentKept)
+        host.rootView.onKeep()
+        XCTAssertEqual(requests, 0)
+        coordinator.updateKeptSentences([])
+        XCTAssertFalse(host.rootView.contentKept)
+        host.rootView.onKeep()
+        XCTAssertEqual(requests, 1)
+        coordinator.show("B", key: "keep", on: NSScreen.main, source: "乙")
+        coordinator.updateKeptSentences([saved])
+        let current = try XCTUnwrap(coordinator.panelContentViews.first as? NSHostingView<TranslationOverlayView>)
+        XCTAssertFalse(current.rootView.contentKept)
     }
 
     func testShortCardKeepsNaturalHeight() {

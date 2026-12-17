@@ -17,12 +17,23 @@ final class GlobalHotKey {
     private var refs: [UInt32: EventHotKeyRef] = [:]
     private var handler: EventHandlerRef?
 
+    /// Test a new combination before replacing the user's working shortcut.
+    func canRegister(_ shortcut: ReplaceShortcut) -> Bool {
+        guard let ref = register(shortcut, id: 0) else { return false }
+        UnregisterEventHotKey(ref)
+        return true
+    }
+
     func set(_ action: TranslationHotKeyAction, shortcut: ReplaceShortcut?) {
         unregister(action)
         guard let shortcut else { return }
         installHandlerIfNeeded()
+        refs[action.rawValue] = register(shortcut, id: action.rawValue)
+    }
+
+    private func register(_ shortcut: ReplaceShortcut, id: UInt32) -> EventHotKeyRef? {
         var hotKeyRef: EventHotKeyRef?
-        let hotKeyID = EventHotKeyID(signature: Self.signature, id: action.rawValue)
+        let hotKeyID = EventHotKeyID(signature: Self.signature, id: id)
         let status = RegisterEventHotKey(
             shortcut.keyCode,
             shortcut.carbonModifiers,
@@ -30,9 +41,7 @@ final class GlobalHotKey {
             GetApplicationEventTarget(),
             0,
             &hotKeyRef)
-        if status == noErr, let hotKeyRef {
-            refs[action.rawValue] = hotKeyRef
-        }
+        return status == noErr ? hotKeyRef : nil
     }
 
     func unregister(_ action: TranslationHotKeyAction) {

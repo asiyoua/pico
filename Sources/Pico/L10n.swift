@@ -15,6 +15,46 @@ enum UILanguage: String, CaseIterable, Identifiable {
 }
 
 enum L10n {
+    static func truncatedClip(_ lang: UILanguage) -> String {
+        lang == .chinese ? "仅翻译前 \(ClipboardExcerpt.limit) 个字符" : "First \(ClipboardExcerpt.limit) characters only"
+    }
+    static func welcome(_ lang: UILanguage) -> String { lang == .chinese ? "欢迎使用 Pico" : "Welcome to Pico" }
+    static func welcomeIntro(_ lang: UILanguage) -> String {
+        lang == .chinese ? "任选一种方式开始，译文会显示在浮窗里。" : "Choose how to translate. Results appear in a floating window."
+    }
+    static func liveInput(_ lang: UILanguage) -> String { lang == .chinese ? "打字翻译" : "Translate as You Type" }
+    static func welcomeTyping(_ lang: UILanguage) -> String {
+        lang == .chinese ? "允许辅助功能后，在备忘录里输入一句话试试。" : "Allow Accessibility, then try typing a sentence in Notes."
+    }
+    static func welcomeCopy(_ keys: String, _ lang: UILanguage) -> String {
+        lang == .chinese ? "开启后复制文字，再按 \(keys)。无需辅助功能权限。" : "Turn on, copy text, then press \(keys). No Accessibility access needed."
+    }
+    static func welcomeDone(_ lang: UILanguage) -> String { lang == .chinese ? "开始使用" : "Get Started" }
+    static func findText(_ lang: UILanguage) -> String { lang == .chinese ? "搜索原文或译文" : "Search originals and translations" }
+    static func noMatches(_ lang: UILanguage) -> String { lang == .chinese ? "没有匹配的记录" : "No matches" }
+    static func recordHistory(_ lang: UILanguage) -> String { lang == .chinese ? "记录翻译历史" : "Save Translation History" }
+    static func notRecording(_ lang: UILanguage) -> String { lang == .chinese ? "不记录" : "Off" }
+    static func selectHistory(_ lang: UILanguage) -> String { lang == .chinese ? "选择" : "Select" }
+    static func selectHistoryScope(search: Bool, _ lang: UILanguage) -> String {
+        if search { return lang == .chinese ? "全选搜索结果" : "Select All Results" }
+        return lang == .chinese ? "全选当前列表" : "Select All Listed"
+    }
+    static func deselectHistory(_ lang: UILanguage) -> String { lang == .chinese ? "取消全选" : "Deselect All" }
+    static func deleteSelected(_ count: Int, _ lang: UILanguage) -> String {
+        lang == .chinese ? "删除所选（\(count)）" : "Delete Selected (\(count))"
+    }
+    static func confirmDeleteSelected(_ count: Int, _ lang: UILanguage) -> String {
+        lang == .chinese ? "将从历史记录和每日备份中删除选中的 \(count) 条记录，无法撤销。Keep 中的收藏会保留。"
+            : "Permanently delete \(count) selected \(count == 1 ? "entry" : "entries") from history and daily backups? Keep is unaffected."
+    }
+    static func deleteOne(_ lang: UILanguage) -> String { lang == .chinese ? "删除这条记录" : "Delete This Entry" }
+    static func confirmDeleteOne(_ lang: UILanguage) -> String {
+        lang == .chinese ? "从历史记录和每日备份中删除这一条？Keep 中的收藏会保留。" : "Delete this entry from history and daily backups? Keep is unaffected."
+    }
+    static func revisions(_ count: Int, _ lang: UILanguage) -> String {
+        lang == .chinese ? "\(count) 个版本" : "\(count) versions"
+    }
+
     // MARK: - Menu bar
 
     static func pause(_ lang: UILanguage) -> String {
@@ -26,6 +66,12 @@ enum L10n {
     static func menuSettings(_ lang: UILanguage) -> String {
         lang == .chinese ? "设置…" : "Settings…"
     }
+    static func menuAbout(_ lang: UILanguage) -> String {
+        lang == .chinese ? "关于 Pico" : "About Pico"
+    }
+    static func menuDiagnostics(_ lang: UILanguage) -> String {
+        lang == .chinese ? "生成诊断报告" : "Generate Diagnostics Report"
+    }
     static func quit(_ lang: UILanguage) -> String {
         lang == .chinese ? "退出" : "Quit"
     }
@@ -36,7 +82,7 @@ enum L10n {
         lang == .chinese ? "Pico 设置" : "Pico Settings"
     }
     static func tabGeneral(_ lang: UILanguage) -> String {
-        lang == .chinese ? "通用" : "General"
+        lang == .chinese ? "通用与隐私" : "General & Privacy"
     }
     static func tabTranslation(_ lang: UILanguage) -> String {
         lang == .chinese ? "翻译" : "Translation"
@@ -44,11 +90,11 @@ enum L10n {
     static func tabOverlay(_ lang: UILanguage) -> String {
         lang == .chinese ? "悬浮窗" : "Overlay"
     }
+    static func tabKept(_ lang: UILanguage) -> String {
+        "Keep"
+    }
     static func tabHistory(_ lang: UILanguage) -> String {
         lang == .chinese ? "历史记录" : "History"
-    }
-    static func tabPrivacy(_ lang: UILanguage) -> String {
-        lang == .chinese ? "隐私" : "Privacy"
     }
     static func tabAbout(_ lang: UILanguage) -> String {
         lang == .chinese ? "关于" : "About"
@@ -186,6 +232,23 @@ enum L10n {
     static func timingShortcut(_ lang: UILanguage) -> String {
         lang == .chinese ? "快捷键触发翻译" : "On Shortcut"
     }
+    static func historyPreview(_ lang: UILanguage) -> String {
+        lang == .chinese ? "预览" : "Preview"
+    }
+    static func historyLineCount(_ count: HistoryPreviewLines, _ lang: UILanguage) -> String {
+        if lang == .chinese { return "\(count.rawValue) 行" }
+        return count == .one ? "1 Line" : "\(count.rawValue) Lines"
+    }
+    static func historyOccurrences(_ count: Int, _ lang: UILanguage) -> String {
+        lang == .chinese ? "共 \(count) 次，查看全文和时间" : "\(count) occurrences. Show full text and times."
+    }
+    static func historyKeep(_ saved: Bool, _ lang: UILanguage) -> String {
+        if saved { return lang == .chinese ? "已存到 Keep" : "Saved to Keep" }
+        return lang == .chinese ? "存到 Keep" : "Save to Keep"
+    }
+    static func historyShowFull(_ lang: UILanguage) -> String {
+        lang == .chinese ? "查看全文" : "Show Full Text"
+    }
     static func historyRetention(_ lang: UILanguage) -> String {
         lang == .chinese ? "保存期限" : "Retention"
     }
@@ -198,26 +261,37 @@ enum L10n {
         case .forever: return lang == .chinese ? "永久" : "Forever"
         }
     }
+    static func historyCopyHint(_ lang: UILanguage) -> String {
+        lang == .chinese ? "右键点击时间，复制完整原文或译文" : "Right-click the time to copy the full original or translation."
+    }
+    static func historyTime(_ lang: UILanguage) -> String { lang == .chinese ? "时间" : "Time" }
     static func historyOriginal(_ lang: UILanguage) -> String { lang == .chinese ? "原文" : "Original" }
     static func historyTranslation(_ lang: UILanguage) -> String { lang == .chinese ? "译文" : "Translation" }
     static func historyIndex(_ lang: UILanguage) -> String { lang == .chinese ? "序号" : "No." }
-    static func historyKept(_ lang: UILanguage) -> String { lang == .chinese ? "留下" : "Kept" }
-    static func historyKeptOnly(_ lang: UILanguage) -> String {
-        lang == .chinese ? "只看留下的" : "Kept only"
+    static func keptAction(_ lang: UILanguage) -> String { "Keep" }
+    static func keptEmpty(_ lang: UILanguage) -> String {
+        lang == .chinese ? "点悬浮窗上的 Keep，或右键点击历史记录收藏。" : "Click Keep on a card or right-click a history entry to save it."
     }
-    static func historyKeptEmpty(_ lang: UILanguage) -> String {
-        lang == .chinese ? "点过「留下」，或者写回输入框的句子，会出现在这里。" : "Sentences you keep, or write back into the field, show up here."
+    static func keptRemove(_ lang: UILanguage) -> String { lang == .chinese ? "移出" : "Remove" }
+    static func keptCount(_ count: Int, _ lang: UILanguage) -> String {
+        lang == .chinese ? "\(count) 条" : (count == 1 ? "1 entry" : "\(count) entries")
     }
+    static func copyOriginal(_ lang: UILanguage) -> String { lang == .chinese ? "复制原文" : "Copy Original" }
+    static func keptOptions(_ lang: UILanguage) -> String { lang == .chinese ? "更多操作" : "More Actions" }
+    static func copied(_ lang: UILanguage) -> String { lang == .chinese ? "已复制" : "Copied" }
+    static func expandText(_ lang: UILanguage) -> String { lang == .chinese ? "展开全文" : "Show More" }
+    static func collapseText(_ lang: UILanguage) -> String { lang == .chinese ? "收起" : "Show Less" }
     static func pauseShortcut(_ lang: UILanguage) -> String {
         lang == .chinese ? "暂停快捷键" : "Pause Shortcut"
     }
     static func protectedTerms(_ lang: UILanguage) -> String {
-        lang == .chinese ? "不翻译的词" : "Words to Keep"
+        lang == .chinese ? "不翻译的词" : "Untranslated Terms"
+    }
+    static func termCount(_ count: Int, _ lang: UILanguage) -> String {
+        lang == .chinese ? "\(count) 个词" : (count == 1 ? "1 term" : "\(count) terms")
     }
     static func protectedTermsHint(_ lang: UILanguage) -> String {
-        lang == .chinese
-            ? "这些词会原样留在译文里。每行一个。软件已经放了一批，你可以直接改，也可以导入文本文件。"
-            : "These words stay as written. One per line. Pico starts with a set you can edit, and you can import a text file."
+        lang == .chinese ? "每行一个词，翻译时保留原样。" : "Enter one term per line to keep its original spelling."
     }
     static func importProtectedTerms(_ lang: UILanguage) -> String {
         lang == .chinese ? "导入" : "Import"
@@ -225,6 +299,7 @@ enum L10n {
     static func protectedTermsImportFailed(_ lang: UILanguage) -> String {
         lang == .chinese ? "这个文件读不了，请换成 UTF-8 文本。" : "Pico could not read that file. Use a UTF-8 text file."
     }
+    static func historyMore(_ lang: UILanguage) -> String { lang == .chinese ? "更多历史记录操作" : "More History Actions" }
     static func historyExport(_ lang: UILanguage) -> String { lang == .chinese ? "导出历史记录" : "Export History" }
     static func historyExportMarkdown(_ lang: UILanguage) -> String { lang == .chinese ? "导出 Markdown" : "Export Markdown" }
     static func historyExportExcel(_ lang: UILanguage) -> String { lang == .chinese ? "导出 Excel" : "Export Excel" }
@@ -245,6 +320,13 @@ enum L10n {
     }
     static func translateShortcut(_ lang: UILanguage) -> String {
         lang == .chinese ? "翻译快捷键" : "Translation Shortcut"
+    }
+    static func speedName(_ milliseconds: Int, _ lang: UILanguage) -> String {
+        switch TranslationSpeed(rawValue: milliseconds) ?? .balanced {
+        case .fast: return speedFast(lang)
+        case .balanced: return speedBalanced(lang)
+        case .relaxed: return speedRelaxed(lang)
+        }
     }
     static func speedFast(_ lang: UILanguage) -> String {
         lang == .chinese ? "快速" : "Fast"
@@ -292,7 +374,7 @@ enum L10n {
         lang == .chinese ? "语言下载未完成。" : "Language download was not completed."
     }
     static func groupActions(_ lang: UILanguage) -> String {
-        lang == .chinese ? "快捷操作" : "Actions"
+        lang == .chinese ? "译文操作" : "Translation Actions"
     }
     static func replaceOriginal(_ lang: UILanguage) -> String {
         lang == .chinese ? "替换原文" : "Replace Original"
@@ -305,6 +387,9 @@ enum L10n {
     }
     static func copyShortcut(_ lang: UILanguage) -> String {
         lang == .chinese ? "复制快捷键" : "Copy Shortcut"
+    }
+    static func shortcutUnavailable(_ lang: UILanguage) -> String {
+        lang == .chinese ? "这个快捷键已被占用，请换一个。" : "This shortcut is already in use. Choose another one."
     }
     static func shortcutRecording(_ lang: UILanguage) -> String {
         lang == .chinese ? "按下快捷键…" : "Press a shortcut…"
@@ -372,7 +457,7 @@ enum L10n {
         lang == .chinese ? "文字大小" : "Text Size"
     }
     static func edgeDistance(_ lang: UILanguage) -> String {
-        lang == .chinese ? "距顶部距离" : "Distance from Top"
+        lang == .chinese ? "屏幕边距" : "Screen Edge Spacing"
     }
     static func newTranslationBehavior(_ lang: UILanguage) -> String {
         lang == .chinese ? "新翻译出现时" : "When a new translation appears"
@@ -427,57 +512,43 @@ enum L10n {
 
     // MARK: 报告问题（诊断报告）
 
-    static func diagnosticsTitle(_ lang: UILanguage) -> String {
-        lang == .chinese ? "报告问题" : "Report a Problem"
-    }
     static func diagnosticsRowLabel(_ lang: UILanguage) -> String {
-        lang == .chinese ? "诊断报告" : "Diagnostics File"
+        lang == .chinese ? "诊断报告" : "Diagnostics"
+    }
+    static func diagnosticsHint(_ lang: UILanguage) -> String {
+        lang == .chinese ? "报告保存在本机，不会自动发送。" : "Saved on this Mac. Nothing is sent automatically."
     }
     static func diagnosticsButton(_ lang: UILanguage) -> String {
-        lang == .chinese ? "生成诊断报告" : "Generate Diagnostics File"
+        lang == .chinese ? "生成报告" : "Generate Report"
+    }
+    static func diagnosticsSaveFailed(_ lang: UILanguage) -> String {
+        lang == .chinese ? "无法保存诊断报告" : "Couldn’t Save the Diagnostics Report"
+    }
+    static func diagnosticsSaveHint(_ lang: UILanguage) -> String {
+        lang == .chinese
+            ? "请检查磁盘剩余空间，以及 Pico 是否可以写入桌面或下载文件夹。"
+            : "Check available disk space and whether Pico can write to your Desktop or Downloads folder."
     }
     static func groupTips(_ lang: UILanguage) -> String {
         lang == .chinese ? "使用技巧" : "Tips"
-    }
-    static func tipResizeTitle(_ lang: UILanguage) -> String {
-        lang == .chinese ? "调整长文卡片高度" : "Resize long cards"
-    }
-    static func tipResizeBody(_ lang: UILanguage) -> String {
-        lang == .chinese
-            ? "长译文卡片底边有拖动把手，上下拖动即可调整高度"
-            : "Long cards have a handle on the bottom edge — drag it up or down."
-    }
-    static func tipResetTitle(_ lang: UILanguage) -> String {
-        lang == .chinese ? "恢复默认高度" : "Restore default height"
-    }
-    static func tipResetBody(_ lang: UILanguage) -> String {
-        lang == .chinese
-            ? "双击底边把手，卡片回到默认大小"
-            : "Double-click the handle to bring the card back to its default size."
     }
     static func tipMoveTitle(_ lang: UILanguage) -> String {
         lang == .chinese ? "移动卡片" : "Move a card"
     }
     static func tipMoveBody(_ lang: UILanguage) -> String {
-        lang == .chinese
-            ? "按住卡片任意位置拖动即可移动，位置会被记住"
-            : "Drag anywhere on a card to move it; its spot is remembered."
+        lang == .chinese ? "拖动卡片，Pico 会记住新位置" : "Drag the card. Pico remembers its new position."
     }
-    static func tipHoverTitle(_ lang: UILanguage) -> String {
-        lang == .chinese ? "从容阅读" : "Read without interruption"
+    static func tipResizeTitle(_ lang: UILanguage) -> String {
+        lang == .chinese ? "调整高度" : "Resize a card"
     }
-    static func tipHoverBody(_ lang: UILanguage) -> String {
-        lang == .chinese
-            ? "鼠标停在卡片上时，自动隐藏会暂停"
-            : "Keeping the cursor on a card pauses auto-hide."
+    static func tipResizeBody(_ lang: UILanguage) -> String {
+        lang == .chinese ? "拖动长卡片底部的把手，双击把手还原" : "Drag the bottom handle on long cards. Double-click to reset."
     }
     static func tipScrollTitle(_ lang: UILanguage) -> String {
-        lang == .chinese ? "查看长译文" : "Scroll long translations"
+        lang == .chinese ? "阅读长文" : "Read long text"
     }
     static func tipScrollBody(_ lang: UILanguage) -> String {
-        lang == .chinese
-            ? "长译文在卡片内滚动查看，滚轮或触控板均可"
-            : "Long translations scroll inside the card with a mouse wheel or trackpad."
+        lang == .chinese ? "悬停时卡片不会隐藏，滚动可看全文" : "Hover to keep the card visible. Scroll to read the full text."
     }
 
     static func positionTopRight(_ lang: UILanguage) -> String {
@@ -579,31 +650,34 @@ enum L10n {
     static func clipboardShortcut(_ lang: UILanguage) -> String {
         lang == .chinese ? "翻译快捷键" : "Hotkey"
     }
-    static func clipboardHint(_ lang: UILanguage) -> String {
-        lang == .chinese
-            ? "在任意应用按快捷键翻译剪贴板内容；自动监听模式下，复制包含源语言的内容即弹出译文。"
-            : "Press the hotkey in any app to translate the clipboard. In auto-watch mode, copying text in the source language shows the translation."
+    static func clipboardHint(_ mode: ClipboardTriggerMode, _ lang: UILanguage) -> String {
+        switch mode {
+        case .autoWatch:
+            return lang == .chinese ? "复制包含源语言的文字后自动翻译。" : "Text in the source language is translated when you copy it."
+        case .hotkey:
+            return lang == .chinese ? "复制文字后按快捷键翻译。" : "Copy text, then press the shortcut to translate it."
+        }
     }
 
     // MARK: - Settings groups
 
     static func groupLaunchTitle(_ lang: UILanguage) -> String {
-        lang == .chinese ? "启动" : "Launch"
+        lang == .chinese ? "通用" : "General"
     }
     static func groupLanguageTitle(_ lang: UILanguage) -> String {
-        lang == .chinese ? "语言与权限" : "Language & Permission"
+        lang == .chinese ? "隐私与权限" : "Privacy & Permissions"
+    }
+    static func translationSwitch(_ lang: UILanguage) -> String {
+        lang == .chinese ? "启用翻译" : "Enable Translation"
     }
     static func groupEngineTitle(_ lang: UILanguage) -> String {
-        lang == .chinese ? "翻译引擎" : "Engine"
+        lang == .chinese ? "语言与引擎" : "Languages & Engine"
     }
     static func groupLanguagesTitle(_ lang: UILanguage) -> String {
-        lang == .chinese ? "语言方向" : "Languages"
+        lang == .chinese ? "语言方向" : "Language Pair"
     }
     static func groupLiveInputTitle(_ lang: UILanguage) -> String {
         lang == .chinese ? "输入翻译" : "Live Input"
-    }
-    static func groupHistoryTitle(_ lang: UILanguage) -> String {
-        lang == .chinese ? "保留与导出" : "Retention & Export"
     }
     static func groupExcludedAppsTitle(_ lang: UILanguage) -> String {
         lang == .chinese ? "排除的应用" : "Excluded Apps"
@@ -612,7 +686,7 @@ enum L10n {
     // MARK: - Auto update
 
     static func autoUpdateGroupTitle(_ lang: UILanguage) -> String {
-        lang == .chinese ? "自动更新" : "Software Update"
+        lang == .chinese ? "软件更新" : "Software Update"
     }
     static func autoUpdateToggle(_ lang: UILanguage) -> String {
         lang == .chinese ? "自动检查更新" : "Check for Updates Automatically"
@@ -701,7 +775,7 @@ enum L10n {
         lang == .chinese ? "清空历史" : "Clear History"
     }
     static func historyClearConfirm(_ lang: UILanguage) -> String {
-        lang == .chinese ? "确定要删除全部翻译历史吗？此操作不可恢复。" : "Delete all translation history? This cannot be undone."
+        lang == .chinese ? "清空全部翻译历史后无法恢复。Keep 中的收藏会保留。" : "Clearing all translation history cannot be undone. Entries in Keep will be preserved."
     }
     static func historyClearAction(_ lang: UILanguage) -> String {
         lang == .chinese ? "全部删除" : "Delete All"
@@ -736,14 +810,20 @@ enum L10n {
     }
     static func aboutBody(_ lang: UILanguage) -> String {
         lang == .chinese
-            ? "一款安静、实时的多语言翻译工具。\n输入框实时翻译 + 剪贴板翻译，低打扰浮窗显示。\n默认本地翻译，内容不出设备。\n\nMIT 开源许可证"
-            : "A quiet, real-time translation tool.\nLive input translation plus clipboard mode in a low-profile overlay.\nLocal by default; your text stays on device.\n\nMIT License"
+            ? "输入或复制文字，在浮窗中查看译文。\n默认使用 macOS 本地翻译。"
+            : "See translations as you type or copy text.\nText stays on your Mac by default."
+    }
+    static func aboutProjectTitle(_ lang: UILanguage) -> String {
+        lang == .chinese ? "项目与支持" : "Project & Support"
+    }
+    static func aboutLicense(_ lang: UILanguage) -> String {
+        lang == .chinese ? "MIT 开源许可证" : "MIT License"
     }
     static func aboutProjectRepo(_ lang: UILanguage) -> String {
         lang == .chinese ? "项目仓库" : "Repository"
     }
     static func aboutContactAuthor(_ lang: UILanguage) -> String {
-        lang == .chinese ? "联系作者" : "Contact the author"
+        lang == .chinese ? "联系作者" : "Contact the Author"
     }
     static func aboutSupportAuthor(_ lang: UILanguage) -> String {
         lang == .chinese ? "支持作者" : "Support the Author"

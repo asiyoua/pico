@@ -4,8 +4,15 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 swift build -c release
 BIN_DIR="$(swift build -c release --show-bin-path)"
-APP="$ROOT/Pico.app"
-rm -rf "$APP"
+# Build next to the destination. A failed build or signature leaves Pico.app intact.
+DEST="$ROOT/Pico.app"
+if [[ -L "$DEST" || ( -e "$DEST" && ! -d "$DEST" ) ]]; then
+  echo "Unexpected app destination: $DEST" >&2
+  exit 1
+fi
+mkdir -p "$ROOT/dist"
+WORK="$(mktemp -d "$ROOT/dist/build.XXXXXXXX")"
+APP="$WORK/Pico.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/Pico" "$APP/Contents/MacOS/Pico"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
@@ -58,4 +65,20 @@ else
     "$APP"
 fi
 codesign --verify --deep --strict "$APP"
-echo "Built $APP (signed with $IDENTITY)"
+cmp Resources/Info.plist "$APP/Contents/Info.plist"
+cmp LICENSE "$APP/Contents/Resources/LICENSE"
+test -x "$APP/Contents/MacOS/Pico"
+# On macOS swap the two bundles atomically. Keep the previous build for rollback.
+swift - "$APP" "$DEST" <<'SWIFT'
+import Darwin
+let source = CommandLine.arguments[1], target = CommandLine.arguments[2]
+if renamex_np(source, target, UInt32(RENAME_EXCL)) != 0 {
+    guard errno == EEXIST, renamex_np(source, target, UInt32(RENAME_SWAP)) == 0 else {
+        perror("Cannot install built app")
+        exit(1)
+    }
+    print("Previous build: " + source)
+}
+SWIFT
+if [[ ! -e "$APP" ]]; then rmdir "$WORK"; fi
+echo "Built $DEST (signed with $IDENTITY)"
